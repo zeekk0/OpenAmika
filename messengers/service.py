@@ -17,7 +17,14 @@ talked in. Her commands are serialized: one turn at a time, in the order the mes
 
 Who may text her: only the user ids on a platform's allow-list (config/messengers.json, Setup page). Anyone
 else is told their id once an hour, so the owner can add it. In a Discord server she answers @mentions
-only; DMs always. Neither needs Discord's privileged "message content" intent.
+only; DMs always. Neither needs Discord's privileged "message content" intent. With discord.listen on
+(docs/MESSENGERS.md) she also hears an allow-listed person's other server messages: her name, the person she
+is talking with going on, replies to her. That needs the Message Content Intent; without it she stays on
+@mentions and the log says so.
+
+discord.listen.places gives one server channel its own rules (a place): who is heard there (the allow list, or
+every human account), whether her bare name wakes her, whether she answers with a Discord reply, its own
+chime-in pacing. discord.listen.servers can make her deaf on a server outside its places.
 """
 from __future__ import annotations
 
@@ -37,8 +44,11 @@ from aiohttp import web
 import socketio
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from core import (CONFIG_PATH, LIMITS, TERMINAL_EVENTS, TITLES, apply_update, incoming_text, light,  # noqa: E402
-                  load_config, public_view, replies_from, save_config, split_message, turn_context)
+from core import (CONFIG_PATH, LIMITS, TERMINAL_EVENTS, TITLES, ChimeAsk, ChimeDecider, Heard,  # noqa: E402
+                  ListenSettings, Place, Room, Said, apply_update, discord_mentions, incoming_text, light,
+                  listen_settings, load_config, place_for, present_people, public_view, replies_from, save_config,
+                  sender_tag, split_message, turn_context)
+from advisors import CHIME_ADVISORS, never_chime  # noqa: E402
 
 try:
     import discord
@@ -63,10 +73,14 @@ class Chat:
     def __init__(self, key, label):
         self.key, self.label = str(key), label
         self.limit = LIMITS.get(self.platform, 4000)
+        self.sender, self.people = None, []    # who wrote the message this chat answers; who she may call on
 
     def ref(self):
         """What is saved as her last chat (enough to find it again after a restart)."""
         return {"platform": self.platform, "chat_id": self.key, "label": self.label}
+
+    def context(self):
+        return turn_context(self.platform, self.sender, self.people)
 
     async def send(self, text):
         raise NotImplementedError
@@ -82,12 +96,34 @@ class Chat:
 class DiscordChat(Chat):
     platform = "discord"
 
-    def __init__(self, channel, label):
+    def __init__(self, channel, label, sender=None, people=None, owner=None, heard=(), spoke=None, addressed="",
+                 reply_to=None):
         super().__init__(channel.id, label)
         self.channel = channel
+        self.sender, self.people = sender, people or []
+        self.owner, self.heard, self.spoke, self.addressed = owner, heard, spoke, addressed
+        self.reply_to = reply_to           # a reference to the message this turn answers, in a place with reply_to
+        self.limit -= 100                  # a mention grows when it becomes <@id>
+
+    def context(self):
+        return turn_context(self.platform, self.sender, self.people, owner=self.owner, heard=self.heard,
+                            addressed=self.addressed)
 
     async def send(self, text):
-        await self.channel.send(text)
+        text = discord_mentions(text, self.people)
+        mentions = discord.AllowedMentions(everyone=False, roles=False, users=True)
+        reply_to, self.reply_to = self.reply_to, None      # only her first message of the turn is the reply
+        if reply_to is not None:
+            # The reply pings the author of the message it answers: the code addresses the right person.
+            try:
+                await self.channel.send(text, allowed_mentions=mentions, reference=reply_to, mention_author=True)
+            except discord.HTTPException as error:         # the message is gone, or its history is closed to her
+                log.info(f"{self.label}: could not send as a reply ({str(error)[:80]}); sending it plain")
+                reply_to = None
+        if reply_to is None:
+            await self.channel.send(text, allowed_mentions=mentions)
+        if self.spoke is not None:
+            self.spoke()
 
     @contextlib.asynccontextmanager
     async def typing(self):
@@ -165,7 +201,7 @@ class BrainLink:
             self.connected = False
             log.info("brain: link lost")
 
-        for event in ("begin", "surface_done", "deep_done", "end", "error"):
+        for event in ("begin", "surface_done", "deep_done", "end", "error", "dropped"):
             async def handler(data=None, _event=event):
                 await self.service.outbox.on_event(_event, data or {})
             sio.on(event, handler)
@@ -239,7 +275,7 @@ class Outbox:
         log.info(f"{chat.label} → her: {text[:80]!r}")
         try:
             async with chat.typing():
-                await brain.send(text, turn.turn_id, turn_context(platform), channel=platform)
+                await brain.send(text, turn.turn_id, chat.context(), channel=platform)
                 try:
                     await asyncio.wait_for(turn.done.wait(), TURN_TIMEOUT_S)
                 except asyncio.TimeoutError:
@@ -328,28 +364,81 @@ class Bot:
         return None
 
 
+INTENT_MISSING = ("discord: the Message Content Intent is not granted to this bot, so listening is off and she "
+                  "answers @mentions and DMs only. Turn it on: Developer Portal → your application → Bot → "
+                  "Privileged Gateway Intents → Message Content Intent → Save Changes, then restart the messengers "
+                  "service.")
+
+
+def _person(user):
+    return {"id": user.id, "handle": user.name, "name": re.sub(r"[\[\]\s]+", " ", user.display_name).strip(),
+            "is_bot": bool(user.bot)}
+
+
 class DiscordBot(Bot):
     platform = "discord"
+    bot_turns = 3       # answers to bot accounts in a row, per channel, before a person must speak
 
     def __init__(self, service):
         super().__init__(service)
         self.client = None
+        self.known = {}                 # allow-listed user id -> {id, handle, name}
+        self.listen = ListenSettings()
+        self.listening = False          # the gateway really sends her server messages that do not @mention her
+        self.rooms = {}
+        self.bot_streak, self.bot_streak_logged = {}, {}    # per channel: answers to bots since a person spoke
+        self.decider = ChimeDecider(self.listen.chime)
+        self.deciders = {}              # channel id -> the ChimeDecider of a place with chime overrides
+        self.advisor = never_chime
+        self.clock = time.monotonic
+
+    async def _people(self):
+        """The allow-listed people (looked up once each). They are who she can call on, except in a place that
+        hears every human, where it is whoever is in the room (core.present_people)."""
+        for user_id in sorted(self.allowed - set(self.known)):
+            try:
+                user = self.client.get_user(user_id) or await self.client.fetch_user(user_id)
+            except Exception as error:
+                log.warning(f"discord: could not look up {user_id}: {error}")
+                continue
+            self.known[user_id] = _person(user)
+        return [self.known[user_id] for user_id in sorted(self.allowed) if user_id in self.known]
 
     async def start(self, token, allowed):
         await self.stop()
         self.allowed = set(allowed)
-        self.status = {"enabled": True, "connected": False, "name": "", "error": ""}
+        self.listen = listen_settings(self.service.cfg["discord"].get("listen"))
+        self.rooms, self.decider, self.deciders = {}, ChimeDecider(self.listen.chime), {}
+        self.bot_streak, self.bot_streak_logged = {}, {}
+        if self.listen.places or self.listen.servers:
+            only = sum(1 for server in self.listen.servers.values() if server.get("only_places"))
+            log.info(f"discord: {len(self.listen.places)} place(s) with their own rules; deaf outside her places "
+                     f"on {only} server(s)")
+        build = CHIME_ADVISORS.get(self.listen.chime.advisor)
+        if build is None:
+            log.warning(f"discord: no chime-in advisor named {self.listen.chime.advisor!r}; she does not chime in")
+            build = CHIME_ADVISORS["never"]
+        self.advisor = build(self.listen.chime.advisor_settings)
+        self.status = {"enabled": True, "connected": False, "name": "", "error": "", "listen": "off"}
         if discord is None:
             self.status["error"] = "discord.py is not installed in the speech python (pip install discord.py)"
             return
+        self._connect(self.listen.enabled)
+        self.task = asyncio.create_task(self._run(token))
+
+    def _connect(self, listening):
         intents = discord.Intents.default()      # DMs and @mentions carry their text without the privileged intent
+        intents.message_content = listening
         client = discord.Client(intents=intents)
-        self.client = client
+        self.client, self.listening = client, listening
+        if listening:
+            self.status["listen"] = "on"
 
         @client.event
         async def on_ready():
             self.status.update(connected=True, name=f"@{client.user.name}", error="")
-            log.info(f"discord: online as @{client.user.name} ({client.user.id})")
+            log.info(f"discord: online as @{client.user.name} ({client.user.id})"
+                     f"{' · listening in server channels' if self.listening else ''}")
 
         @client.event
         async def on_message(message):
@@ -358,11 +447,20 @@ class DiscordBot(Bot):
             except Exception as error:
                 log.warning(f"discord: message handling failed: {error}")
 
-        self.task = asyncio.create_task(self._run(token))
+        return client
 
     async def _run(self, token):
         try:
-            await self.client.start(token)
+            try:
+                await self.client.start(token)
+            except discord.PrivilegedIntentsRequired:
+                if not self.listening:
+                    raise
+                log.warning(INTENT_MISSING)
+                with contextlib.suppress(Exception):
+                    await self.client.close()
+                self.status["listen"] = "mention-only: the Message Content Intent is not granted"
+                await self._connect(False).start(token)
         except asyncio.CancelledError:
             raise
         except discord.LoginFailure:
@@ -381,24 +479,149 @@ class DiscordBot(Bot):
         await super().stop()
 
     async def _on_message(self, message):
-        if message.author.bot or self.client is None:
+        if self.client is None or message.author.id == getattr(self.client.user, "id", None):
             return
-        text = message.content or ""
-        if message.guild is not None:
-            if self.client.user not in message.mentions:
+        place = self._place(message)
+        if place.deaf:
+            return
+        if message.author.bot and place.hear == "humans":
+            self._background(message, place)        # where every human is heard, bots do not address bots
+            return
+        if message.author.bot:
+            # Other companions are bot accounts. The allow list decides who she hears, bot or person;
+            # a bot that is not on it is ignored without the "ask the owner" hint a person gets.
+            if message.author.id not in self.allowed:
                 return
-            text = re.sub(rf"<@!?{self.client.user.id}>", " ", text)
-        if message.author.id not in self.allowed:
-            if self.hint_due(message.author.id):
+            if self.bot_streak.get(message.channel.id, 0) >= self.bot_turns:
+                if not self.bot_streak_logged.get(message.channel.id):
+                    self.bot_streak_logged[message.channel.id] = True
+                    log.info(f"discord: {self.bot_turns} answers to bots in a row with no person speaking; "
+                             "quiet toward bots here until a person speaks")
+                return
+        else:
+            self.bot_streak.pop(message.channel.id, None)
+            self.bot_streak_logged.pop(message.channel.id, None)
+        me, in_server = self.client.user, message.guild is not None
+        mentioned = me in message.mentions
+        if in_server and not mentioned and not self.listening:
+            return
+        if message.author.id not in self.allowed and place.hear != "humans":
+            if (mentioned or not in_server) and self.hint_due(message.author.id):
                 await message.channel.send(self.hint_text(message.author.id))
             return
-        text = incoming_text(text)
+        text = self._text(message)
         if not text:
             return
-        where = "DM" if message.guild is None else f"#{getattr(message.channel, 'name', message.channel.id)}"
-        chat = DiscordChat(message.channel, f"Discord {where} with @{message.author.name}")
+        people = await self._people()
+        if in_server:
+            chat, text = await self._server_turn(message, text, people, mentioned, place)
+            if chat is None:
+                return
+        else:
+            owner = str(self.service.cfg["discord"].get("owner") or "")
+            sender = next((dict(p) for p in people if p["id"] == message.author.id), None)
+            if sender is not None:
+                sender["owner"] = str(message.author.id) == owner
+                if not sender["owner"]:
+                    text = f"{sender_tag('discord', sender)} {text}"
+            chat = DiscordChat(message.channel, f"Discord DM with @{message.author.name}", sender, [])
+        if message.author.bot:
+            self.bot_streak[message.channel.id] = self.bot_streak.get(message.channel.id, 0) + 1
         await self.service.remember_chat(chat)
         await self.service.outbox.put(chat, text, "discord")
+
+    def _place(self, message):
+        """The rules where this message was written. A DM is no place: the allow list, as ever."""
+        if message.guild is None:
+            return Place(self.listen)
+        return place_for(self.listen, message.channel.id, message.guild.id)
+
+    def _text(self, message):
+        """The message's words as she reads them: her own @ cut out of a server message, anyone else's as
+        @handle."""
+        text = message.content or ""
+        if message.guild is not None:
+            text = re.sub(rf"<@!?{self.client.user.id}>", " ", text)
+        for person in message.mentions:         # anyone else named in it reads as @handle, not <@123>
+            text = re.sub(rf"<@!?{person.id}>", f"@{person.name}", text)
+        return incoming_text(text)
+
+    def _said(self, message, text, sender, mentioned=False):
+        me = self.client.user
+        replied = getattr(getattr(message, "reference", None), "resolved", None)
+        replied_author = getattr(replied, "author", None)
+        others = tuple({u.id: _person(u) for u in (*message.mentions, replied_author)
+                        if u is not None and u.id != me.id}.values())
+        return Said(sender, text, self.clock(), mentions_her=mentioned,
+                    replies_to_her=getattr(replied_author, "id", None) == me.id, to_others=bool(others), others=others)
+
+    def _background(self, message, place):
+        """A bot account's message in a place that hears every human: never a turn and never a question for
+        the chime-in advisor, only a line of the room, so she knows what a companion said when a person next
+        speaks to her. Like a person's overheard line, one that addresses someone else ends her conversation."""
+        text = self._text(message) if self.listening else ""
+        if text:
+            room = self.rooms.setdefault(message.channel.id, Room(place.listen))
+            room.record(self._said(message, text, _person(message.author)), Heard.OVERHEARD)
+
+    def _decider(self, channel_id, place):
+        """Her chime-in pacing where this was said: a place with chime overrides keeps its own cooldown and
+        hourly count, every other channel shares one."""
+        if not place.own_chime:
+            return self.decider
+        return self.deciders.setdefault(channel_id, ChimeDecider(place.listen.chime))
+
+    async def _server_turn(self, message, text, people, mentioned, place):
+        """(chat, tagged text) for a server message she answers, (None, text) for one she only overhears.
+        Every speaker is tagged the same way, him included; the context says once which handle is his."""
+        sender = next((dict(p) for p in people if p["id"] == message.author.id), None) or _person(message.author)
+        said = self._said(message, text, sender, mentioned)
+        heard, lines, spoke = Heard.ADDRESSED, (), None
+        if self.listening:
+            room = self.rooms.setdefault(message.channel.id, Room(place.listen))
+            names, decider = self._names(message), self._decider(message.channel.id, place)
+            lines = room.transcript()
+            heard = room.classify(said, names if place.name_wake else ())
+            if (heard is Heard.OVERHEARD and decider.open(said.at)
+                    and await self._chime(ChimeAsk(names, lines, said), decider)):
+                decider.record(said.at)
+                heard = Heard.CHIMING_IN
+            room.record(said, heard)
+
+            def spoke():
+                room.spoke(sender["id"], self.clock())
+        if not heard.answered:
+            return None, text
+        owner_id = str(self.service.cfg["discord"].get("owner") or "")
+        owner = next((p for p in people if str(p["id"]) == owner_id), None)
+        if place.hear == "humans":
+            people = present_people(sender, lines, owner)
+        where = f"#{getattr(message.channel, 'name', message.channel.id)}"
+        log.info(f"discord {where}{place.note}: {heard.value} · @{sender['handle']}")
+        chat = DiscordChat(message.channel, f"Discord {where} with @{message.author.name}", sender, people,
+                           owner=owner, heard=lines, spoke=spoke,
+                           addressed="mention" if mentioned else "reply" if said.replies_to_her else "",
+                           reply_to=message.to_reference(fail_if_not_exists=False) if place.reply_to else None)
+        return chat, f"{sender_tag('discord', sender)} {text}"
+
+    def _names(self, message):
+        me, member = self.client.user, getattr(message.guild, "me", None)
+        names = (me.name, getattr(me, "display_name", ""), getattr(member, "display_name", "")) + self.listen.nicknames
+        return tuple(dict.fromkeys(n for n in names if n))
+
+    async def _chime(self, ask, decider):
+        started = time.monotonic()
+        try:
+            p_yes = float(await self.advisor(ask))
+        except Exception as error:
+            log.warning(f"discord: the chime-in advisor failed, P(YES) 0: {error}")
+            p_yes = 0.0
+        ms = (time.monotonic() - started) * 1000
+        eagerness = decider.eagerness_for(ask.said)
+        join = decider.joins(p_yes, ask.said)
+        log.info(f"discord: chime-in advisor {self.listen.chime.advisor}: P(YES) {p_yes:.2g} in {ms:.0f} ms;"
+                 f" decider at eagerness {eagerness:.2f}: {'joins' if join else 'stays quiet'}")
+        return join
 
     async def chat_from_ref(self, ref):
         if self.client is None or not self.status.get("connected"):
@@ -406,7 +629,8 @@ class DiscordBot(Bot):
         channel = self.client.get_channel(int(ref["chat_id"]))
         if channel is None:
             channel = await self.client.fetch_channel(int(ref["chat_id"]))
-        return DiscordChat(channel, ref.get("label") or "Discord")
+        return DiscordChat(channel, ref.get("label") or "Discord", None,
+                           await self._people() if getattr(channel, "guild", None) is not None else [])
 
 
 class TelegramBot(Bot):
@@ -541,7 +765,8 @@ class Service:
         """Start, stop or restart each bot so it matches the config (only what changed is touched)."""
         for platform, bot in self.bots.items():
             block = self.cfg[platform]
-            want = (block["token"], tuple(block["allowed_users"])) if block["enabled"] and block["token"] else None
+            want = ((block["token"], tuple(block["allowed_users"]), json.dumps(block.get("listen"), sort_keys=True))
+                    if block["enabled"] and block["token"] else None)
             if want == bot.applied:
                 continue
             bot.applied = want
