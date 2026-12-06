@@ -37,9 +37,10 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 def cached_snapshot(repo: str) -> bool:
     """Is a snapshot of `repo` in the local Hugging Face cache? A plain filesystem check, made before the
     Hub libraries are imported (they read HF_HUB_OFFLINE at import time)."""
-    home = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
-    hub = os.environ.get("HF_HUB_CACHE") or os.path.join(home, "hub")
-    snapshots = os.path.join(hub, "models--" + repo.replace("/", "--"), "snapshots")
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    home = os.environ.get("HF_HOME") or os.path.join(cache, "huggingface")
+    hub = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE") or os.path.join(home, "hub")
+    snapshots = os.path.join(os.path.expanduser(hub), "models--" + repo.replace("/", "--"), "snapshots")
     try:
         return any(os.path.isfile(os.path.join(snapshots, d, "config.json")) for d in os.listdir(snapshots))
     except OSError:

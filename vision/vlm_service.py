@@ -70,8 +70,10 @@ class SmallVLM:
         Hub libraries are imported (their offline switch is read at import time)."""
         import os
         from pathlib import Path
-        hub = os.environ.get("HF_HUB_CACHE") or str(Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub")
-        snapshots = Path(hub) / ("models--" + repo.replace("/", "--")) / "snapshots"
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        home = Path(os.environ.get("HF_HOME") or cache / "huggingface")
+        hub = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE") or home / "hub"
+        snapshots = Path(os.path.expanduser(hub)) / ("models--" + repo.replace("/", "--")) / "snapshots"
         return any((p / "config.json").is_file() for p in snapshots.glob("*")) if snapshots.is_dir() else False
 
     def load(self):

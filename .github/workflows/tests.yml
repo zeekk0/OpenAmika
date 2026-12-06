@@ -15,7 +15,11 @@ permissions:
 
 jobs:
   browser:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     defaults:
       run:
@@ -29,11 +33,20 @@ jobs:
         with:
           version: '11.1.0'
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec playwright install chromium
+      - name: Install Chromium
+        if: runner.os != 'Linux'
+        run: pnpm exec playwright install chromium
+      - name: Install Chromium and system dependencies
+        if: runner.os == 'Linux'
+        run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test
 
   offline:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       PYTHONUTF8: "1"
@@ -50,8 +63,9 @@ jobs:
       - name: Install the brain and test dependencies
         run: python -m pip install -r brain/requirements.txt -r requirements-dev.txt
       - name: Offline test suite
-        # The runner's default TEMP is an 8.3 short path (C:\Users\RUNNER~1\...); the memory store resolves its
-        # folder to the long name, so the tests that compare backup paths need a temp folder without short names.
+        # On Windows the runner's default TEMP is an 8.3 short path (C:\Users\RUNNER~1\...); the memory store
+        # resolves its folder to the long name, so the tests that compare backup paths need a temp folder without
+        # short names. Setting TEMP/TMP to runner.temp keeps that behavior on Windows and is safe on Linux.
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}

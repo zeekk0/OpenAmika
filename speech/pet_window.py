@@ -8,11 +8,11 @@ pywebview window. pet.py runs in the brain environment's Python, where pywebview
 POST /api/pet/open, /api/pet/close, /api/pet/install), which starts that Python, waits until her page is alive in the
 window, and can ask the window to close.
 
-How the two processes find each other: pet.py holds a named Windows event for as long as its window lives
-(event_name() here, instance_name() there: the same name, made from the folder OpenAmika is in), and makes a second
-one, "<name>-ready", when her page in the window has asked for its hand-over. The first event existing means "her
-window is open"; setting it means "close now". No port and no file: Windows drops both events with the process, so
-nothing stale is left behind after a crash.
+How the two processes find each other: pet.py holds a named Windows event on Windows or an abstract Unix socket on
+Linux for as long as its window lives (event_name() here, instance_name() there: the same name, made from the folder
+OpenAmika is in), and makes a second one, "<name>-ready", when her page in the window has asked for its hand-over. The
+first handle existing means "her window is open"; setting the event (Windows) or sending b"close" (Linux) means "close
+now". No port and no file: the OS drops both handles with the process, so nothing stale is left behind after a crash.
 
 Standard library only: the speech environment has no pywebview and needs none.
 """
@@ -23,7 +23,10 @@ import hashlib
 import ipaddress
 import json
 import os
+import signal
+import socket
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -47,6 +50,12 @@ FORWARDED = ('x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'forwar
              'tailscale-user-login')
 RECHECK_S = 10.0                 # "pywebview is missing" is asked again after this long; "it is there" is kept
 CHECK = 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec("webview") else 3)'
+CHECK_LINUX = (
+    'import importlib.util, sys; f = importlib.util.find_spec; '
+    'ok = bool(importlib.util.find_spec("webview") and f("qtpy") and ('
+    '(f("PyQt6") and f("PyQt6.QtWebEngineWidgets")) or (f("PySide6") and f("PySide6.QtWebEngineWidgets")))); '
+    'sys.exit(0 if ok else 3)'
+)
 
 _installed = {}                  # python path -> (verdict, when it was checked)
 _child = None                    # the pet.py process this server started (None: none, or she was opened another way)
@@ -75,7 +84,17 @@ def is_local(client_host, headers) -> bool:
     return (name or '').lower() in LOCAL_NAMES
 
 
-# ── which Python, and does it have pywebview ────────────────────────────────────────────────────────────────────
+# ── platform support, which Python, and does it have pywebview ─────────────────────────────────────────────────
+def supported(env=None) -> bool:
+    """True on Windows, or on Linux when a graphical session (DISPLAY or WAYLAND_DISPLAY) is present."""
+    if os.name == 'nt':
+        return True
+    if sys.platform == 'linux':
+        env = getattr(os, 'environ', {}) if env is None else env
+        return bool(env.get('DISPLAY') or env.get('WAYLAND_DISPLAY'))
+    return False
+
+
 def pet_python(env=None, root=ROOT) -> Path:
     """The Python her window runs in. The launcher names its own (AMIKA_PET_PYTHON: launch.py runs in the brain
     environment, and `launch.py --pet` looks for pywebview there too); without the launcher it is settings.json's
@@ -93,19 +112,22 @@ def pet_python(env=None, root=ROOT) -> Path:
     if named:
         path = Path(named)
         return path if path.is_absolute() else root / path
-    return root / 'envs' / 'brain' / 'Scripts' / 'python.exe'
+    if os.name == 'nt':
+        return root / 'envs' / 'brain' / 'Scripts' / 'python.exe'
+    return root / 'envs' / 'brain' / 'bin' / 'python'
 
 
 def has_pywebview(python, fresh=False) -> bool:
-    """Whether `python` can import pywebview (asked of that Python itself: it is not this one). A yes is kept; a no
-    is asked again after RECHECK_S seconds, or at once with fresh=True (after an install)."""
+    """Whether `python` can import pywebview (and Qt6 WebEngine on Linux). Asked of that Python itself: it is not this
+    one. A yes is kept; a no is asked again after RECHECK_S seconds, or at once with fresh=True (after an install)."""
     key = str(python)
     with _lock:
         known = _installed.get(key)
     if known and not fresh and (known[0] or time.monotonic() - known[1] < RECHECK_S):
         return known[0]
+    check = CHECK_LINUX if sys.platform == 'linux' else CHECK
     try:
-        verdict = subprocess.run([key, '-c', CHECK], cwd=str(ROOT), stdin=subprocess.DEVNULL, capture_output=True,
+        verdict = subprocess.run([key, '-c', check], cwd=str(ROOT), stdin=subprocess.DEVNULL, capture_output=True,
                                  timeout=30, creationflags=NO_WINDOW).returncode == 0
     except (OSError, subprocess.SubprocessError):
         verdict = False
@@ -123,13 +145,16 @@ def forget_pywebview(python=None) -> None:
             _installed.pop(str(python), None)
 
 
-# ── the named event ─────────────────────────────────────────────────────────────────────────────────────────────
+# ── the named event (Windows) / abstract Unix socket (Linux) ───────────────────────────────────────────────────
 def event_name(root=ROOT) -> str:
-    """The name of the event pet.py holds while her window is open (pet.py instance_name(): keep the two the same).
-    One per OpenAmika folder, so two installs on one PC do not see each other's window; "Local" keeps it inside
-    this Windows session."""
+    """The name of the event (Windows) or abstract Unix socket (Linux) pet.py holds while her window is open (pet.py
+    instance_name(): keep the two the same). One per OpenAmika folder, so two installs on one PC do not see each
+    other's window."""
     key = os.path.normcase(str(Path(root).resolve()))
-    return r'Local\OpenAmika-pet-' + hashlib.sha1(key.encode('utf-8')).hexdigest()[:16]
+    digest = hashlib.sha1(key.encode('utf-8')).hexdigest()[:16]
+    if os.name == 'nt':
+        return r'Local\OpenAmika-pet-' + digest
+    return 'openamika-pet-' + digest
 
 
 def _kernel32():
@@ -148,15 +173,23 @@ def _kernel32():
 
 
 def running(name=None) -> bool:
-    """True while her window is open (whoever opened it): the event exists. Cheap: one kernel call."""
-    if os.name != 'nt':
-        return False
-    k32 = _kernel32()
-    handle = k32.OpenEventW(SYNCHRONIZE, False, name or event_name())
-    if handle:
-        k32.CloseHandle(handle)
-        return True
-    return ctypes.get_last_error() == ERROR_ACCESS_DENIED     # it is there, held by a process started as administrator
+    """True while her window is open (whoever opened it): the event or abstract socket exists."""
+    if os.name == 'nt':
+        k32 = _kernel32()
+        handle = k32.OpenEventW(SYNCHRONIZE, False, name or event_name())
+        if handle:
+            k32.CloseHandle(handle)
+            return True
+        return ctypes.get_last_error() == ERROR_ACCESS_DENIED # it is there, held by a process started as administrator
+    if sys.platform == 'linux':
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.2)
+                sock.connect('\0' + (name or event_name()))
+                return True
+        except OSError:
+            return False
+    return False
 
 
 # ── open, close, install (blocking: call them from a worker thread) ─────────────────────────────────────────────
@@ -181,17 +214,53 @@ def _said(path, start, limit=400) -> str:
     return ' '.join(lines)[:limit]
 
 
-def _kill_tree(pid) -> None:
-    """The process with its children (her window's WebView2 processes)."""
+def _kill_tree(pid, proc=None) -> None:
+    """The process with its children (her window's WebView2 or Qt WebEngine processes)."""
+    if os.name == 'nt':
+        try:
+            subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=20, creationflags=NO_WINDOW)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return
     try:
-        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], stdin=subprocess.DEVNULL, capture_output=True,
-                       timeout=20, creationflags=NO_WINDOW)
-    except (OSError, subprocess.SubprocessError):
-        pass
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if proc is not None:
+            proc.poll()
+        try:
+            os.killpg(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if proc is not None:
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.SubprocessError:
+            pass
 
 
 def _failed(reason, code='failed') -> dict:
     return {'ok': False, 'code': code, 'reason': reason}
+
+
+def _unsupported_reason() -> str:
+    if sys.platform == 'linux':
+        return 'Her desktop window needs a graphical session (DISPLAY or WAYLAND_DISPLAY).'
+    return 'Her desktop window is supported on Windows and Linux only.'
 
 
 def start(base_url, *, power=False, mic=False, audio=None, voice_output=None, python=None, script=PET, name=None, wait=25.0, log=LOG) -> dict:
@@ -202,11 +271,11 @@ def start(base_url, *, power=False, mic=False, audio=None, voice_output=None, py
     in the child's environment; readiness then waits for the page to resolve and apply its own device IDs.
     voice_output preserves the page's spoken-reply setting before the pet connects.
     Returns {'ok': True} ('already': True when her window was open before), or {'ok': False, 'code', 'reason'} with
-    code 'unsupported' (not Windows), 'no_python', 'not_installed' (pywebview is missing: install() adds it),
+    code 'unsupported', 'no_python', 'not_installed' (pywebview / Qt6 WebEngine is missing: install() adds it),
     'closed' (it opened and went away) or 'failed'."""
     global _child
-    if os.name != 'nt':
-        return _failed('Her desktop window is Windows-only for now.', 'unsupported')
+    if not supported():
+        return _failed(_unsupported_reason(), 'unsupported')
     name = name or event_name()
     if running(name):
         return {'ok': True, 'already': True}
@@ -214,7 +283,8 @@ def start(base_url, *, power=False, mic=False, audio=None, voice_output=None, py
     if not python.is_file():
         return _failed(f'The Python for her desktop window was not found: {python}', 'no_python')
     if not has_pywebview(python):
-        return _failed('Her desktop window needs one small install first (pywebview).', 'not_installed')
+        need = 'pywebview and PyQt6-WebEngine' if sys.platform == 'linux' else 'pywebview'
+        return _failed(f'Her desktop window needs one small install first ({need}).', 'not_installed')
     command = [str(python), '-X', 'utf8', str(script), '--url', str(base_url), '--close-with', str(os.getpid())]
     command += ['--power'] if power else []
     command += ['--mic'] if mic else []
@@ -233,8 +303,13 @@ def start(base_url, *, power=False, mic=False, audio=None, voice_output=None, py
                          f"{' '.join(command)}\n".encode('utf-8'))
             handle.flush()
             offset = handle.tell()
-            proc = subprocess.Popen(command, cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL, stdout=handle,
-                                    stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+            popen_kwargs = dict(cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL, stdout=handle,
+                                stderr=subprocess.STDOUT)
+            if os.name == 'nt':
+                popen_kwargs['creationflags'] = NO_WINDOW
+            else:
+                popen_kwargs['start_new_session'] = True
+            proc = subprocess.Popen(command, **popen_kwargs)
     except OSError as error:
         return _failed(f'Her desktop window could not start: {error}')
     deadline = time.monotonic() + wait
@@ -246,7 +321,7 @@ def start(base_url, *, power=False, mic=False, audio=None, voice_output=None, py
             if running(name):                    # another start won the race: that window is hers too
                 return {'ok': True, 'already': True}
             if code == 2:
-                forget_pywebview(python)         # pet.py: no pywebview, or no WebView2 runtime
+                forget_pywebview(python)         # pet.py: no pywebview, WebView2, or Qt6 WebEngine
             said = _said(log, offset)
             if code == 0:
                 return _failed(said or 'Her desktop window opened and closed again.', 'closed')
@@ -254,7 +329,7 @@ def start(base_url, *, power=False, mic=False, audio=None, voice_output=None, py
         if time.monotonic() >= deadline:
             if audio is None and running(name):  # without a device transfer, the slow page is hers to finish
                 break
-            _kill_tree(proc.pid)
+            _kill_tree(proc.pid, proc)
             return _failed(f'Her desktop window did not open in time. See logs/{log.name}.')
         time.sleep(0.1)
     with _lock:
@@ -266,29 +341,40 @@ def close(name=None, wait=6.0) -> dict:
     """Ask her window to close (whoever opened it) and wait until it has gone.
     {'ok': True, 'was_running': bool}, or {'ok': False, 'reason': ...} when it stays."""
     global _child
-    if os.name != 'nt':
-        return {'ok': True, 'was_running': False}
     name = name or event_name()
-    k32 = _kernel32()
-    handle = k32.OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, False, name)
-    if not handle:
-        if ctypes.get_last_error() == ERROR_FILE_NOT_FOUND:
+    if os.name == 'nt':
+        k32 = _kernel32()
+        handle = k32.OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, False, name)
+        if not handle:
+            if ctypes.get_last_error() == ERROR_FILE_NOT_FOUND:
+                with _lock:
+                    _child = None
+                return {'ok': True, 'was_running': False}
+            return {'ok': False, 'reason': 'Her window was started as administrator, so this page may not close it. '
+                                           'Close it with its own ✕ button (hover her).'}
+        try:
+            k32.SetEvent(handle)
+        finally:
+            k32.CloseHandle(handle)              # an open handle would keep the event (and "running") alive
+    elif sys.platform == 'linux':
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(1.0)
+                sock.connect('\0' + name)
+                sock.sendall(b'close')
+        except OSError:
             with _lock:
                 _child = None
             return {'ok': True, 'was_running': False}
-        return {'ok': False, 'reason': 'Her window was started as administrator, so this page may not close it. '
-                                       'Close it with its own ✕ button (hover her).'}
-    try:
-        k32.SetEvent(handle)
-    finally:
-        k32.CloseHandle(handle)                  # an open handle would keep the event (and "running") alive
+    else:
+        return {'ok': True, 'was_running': False}
     with _lock:
         proc = _child
     deadline = time.monotonic() + wait
     while running(name) and time.monotonic() < deadline:
         time.sleep(0.1)
     if running(name) and proc is not None and proc.poll() is None:
-        _kill_tree(proc.pid)                     # ours, and it did not listen
+        _kill_tree(proc.pid, proc)               # ours, and it did not listen
         deadline = time.monotonic() + 3.0
         while running(name) and time.monotonic() < deadline:
             time.sleep(0.1)
@@ -300,10 +386,10 @@ def close(name=None, wait=6.0) -> dict:
 
 
 def install(python=None, requirements=REQUIREMENTS, log=INSTALL_LOG, timeout=600.0) -> dict:
-    """pip-install her window's one package (pywebview, about 5 MB) into the Python her window runs in: the page's
-    "Install and open". The same as the README's `python -m pip install -r brain/requirements-pet.txt`."""
-    if os.name != 'nt':
-        return _failed('Her desktop window is Windows-only for now.', 'unsupported')
+    """pip-install her window's dependencies into the Python her window runs in: the page's "Install and open".
+    The same as `python -m pip install -r brain/requirements-pet.txt`."""
+    if not supported():
+        return _failed(_unsupported_reason(), 'unsupported')
     python = Path(python or pet_python())
     if not python.is_file():
         return _failed(f'The Python for her desktop window was not found: {python}', 'no_python')

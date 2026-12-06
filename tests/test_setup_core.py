@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -92,6 +93,34 @@ def test_the_voice_server_path_is_the_one_settings_example_json_has_on_windows(c
         assert tts["command"][1:] == example["command"][1:]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX venv symlinks")
+def test_settings_keep_venv_paths_when_python_is_a_symlink(checkout, tmp_path_factory):
+    base = tmp_path_factory.mktemp("base") / "python"
+    base.touch()
+    paths = ["envs/brain/bin/python", "envs/speech/bin/python", "envs/embed/bin/python",
+             "envs/vision/bin/python", "vendor/tts-engine/.venv/bin/python"]
+    for path in paths:
+        vpy = checkout / path
+        vpy.parent.mkdir(parents=True)
+        vpy.symlink_to(base)
+    cfg = core.settings_from_example("cpu", vision_on=True)
+    assert [cfg["brain_python"], cfg["speech_python"], cfg["embedder"]["python"],
+            cfg["vision"]["python"], cfg["services"]["tts"]["command"][0]] == paths
+    assert core.rel(base) == str(base)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX venv symlinks")
+def test_settings_report_an_incomplete_venv_for_a_dangling_python_link(checkout):
+    vpy = checkout / "envs/brain/bin/python"
+    vpy.parent.mkdir(parents=True)
+    vpy.symlink_to(checkout.parent / "removed-python")
+    (checkout / "settings.json").write_text(json.dumps({"brain_python": "envs/brain/bin/python"}), encoding="utf-8")
+    core.ensure_settings("cpu", False, ns(check=True))
+    mark, detail = rows()["settings.json"]
+    assert mark == "--"
+    assert "see the brain row" in detail
+
+
 def test_a_conda_environment_from_the_old_readme_is_used_as_it_is(checkout):
     if not core.IS_WIN:
         pytest.skip("conda -p layout is a Windows path")
@@ -165,7 +194,8 @@ def test_a_rerun_after_an_interrupted_first_run_ends_with_ok_settings(checkout, 
     assert got["settings.json"][0] == "OK" and not any(mark == "!!" for mark, _ in got.values())
     assert got["vision model"] == ("OK", "Qwen/Qwen3-VL-2B-Instruct")
     assert list(got)[-2:] == ["settings.json", "brain/.env"]                 # written after the environments
-    assert (".\\Start_OpenAmika.bat" if core.IS_WIN else "launch.py") in out.getvalue()      # PowerShell needs the .\
+    starter = ".\\Start_OpenAmika.bat" if core.IS_WIN else "./start_openamika.sh" if core.IS_LINUX else "launch.py"
+    assert starter in out.getvalue()
 
 
 def test_models_named_in_settings_json_are_the_ones_fetched(checkout):
@@ -224,7 +254,8 @@ def test_check_on_an_empty_checkout_lists_everything_and_changes_nothing(checkou
     assert got["settings.json"][0] == "!!" and got["speech model"][0] == "!!"
     assert got["memory model"][0] == "--" and "skipped: needs memory (embedder)" in got["memory model"][1]
     assert got["vision (her eyes)"] == ("--", "not installed yet: this script installs them on this GPU")
-    assert "Not ready: run this script without --check" in out.getvalue()
+    setup = "./scripts/setup_linux.sh" if core.IS_LINUX else "this script"
+    assert f"Not ready: run {setup} without --check" in out.getvalue()
     assert sorted(p.name for p in checkout.iterdir()) == [".env.example", "brain", "settings.example.json"]
 
 
@@ -263,7 +294,8 @@ def test_the_inner_folder_of_a_github_zip_is_recognised():
     assert core.zip_outer(Path("D:/OpenAmika/OpenAmika")) is None                        # a clone inside a clone's name
 
 
-def test_the_cd_line_suits_the_shell():
+def test_the_cd_line_suits_the_shell(monkeypatch):
+    monkeypatch.setattr(core, "IS_WIN", True)
     root = Path("D:/Tools/OpenAmika")
     assert core.cd_command(root, "powershell") == f'cd "{root}"'
     assert core.cd_command(root, "cmd") == f'cd /d "{root}"'                             # cmd changes the drive with /d
@@ -271,6 +303,7 @@ def test_the_cd_line_suits_the_shell():
 
 
 def test_caller_shell_comes_from_the_windows_entry_point_or_git_bash(monkeypatch):
+    monkeypatch.setattr(core, "IS_WIN", True)
     for var in ("OPENAMIKA_CALLER_SHELL", "MSYSTEM"):
         monkeypatch.delenv(var, raising=False)
     assert core.caller_shell() == "powershell"
@@ -281,7 +314,8 @@ def test_caller_shell_comes_from_the_windows_entry_point_or_git_bash(monkeypatch
     assert core.caller_shell() == "bash"
 
 
-def test_a_window_outside_her_folder_gets_the_exact_cd_line(tmp_path):
+def test_a_window_outside_her_folder_gets_the_exact_cd_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "IS_WIN", True)
     outer = tmp_path / "OpenAmika-main"
     inner = outer / "OpenAmika-main"
     inner.mkdir(parents=True)
@@ -301,6 +335,8 @@ def test_a_window_outside_her_folder_gets_the_exact_cd_line(tmp_path):
 
 
 def test_the_summary_ends_with_the_cd_line_when_the_window_is_elsewhere(checkout, monkeypatch, tmp_path):
+    monkeypatch.setattr(core, "IS_WIN", True)
+    monkeypatch.setattr(core, "IS_LINUX", False)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.setenv("OPENAMIKA_CALLER_DIR", str(elsewhere))
@@ -313,6 +349,32 @@ def test_the_summary_ends_with_the_cd_line_when_the_window_is_elsewhere(checkout
         core.main(["--check"])
     text = out.getvalue()
     assert f'cd "{checkout}"' in text and str(elsewhere) in text
+
+
+def test_linux_setup_summary_uses_bash_and_shell_scripts(checkout, monkeypatch, no_token):
+    monkeypatch.setattr(core, "IS_WIN", False)
+    monkeypatch.setattr(core, "IS_LINUX", True)
+    monkeypatch.setattr(core.base, "find_base_python", lambda explicit: (["python3.11"], (3, 11, 9)))
+    monkeypatch.setenv("OPENAMIKA_CALLER_SHELL", "bash")
+    monkeypatch.setenv("OPENAMIKA_CALLER_DIR", str(checkout.parent))
+    monkeypatch.setattr(core, "gpu_info", lambda: None)
+    monkeypatch.setattr(core, "ensure_env", lambda *args: None)
+    monkeypatch.setattr(core, "ensure_speech_model", lambda *args: None)
+    monkeypatch.setattr(core, "ensure_hf_model", lambda *args, **kwargs: None)
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        assert core.main(["--no-token-prompt", "--vision", "off"]) == 0
+    text = out.getvalue()
+    assert f"cd -- {shlex.quote(str(checkout))}" in text
+    assert "./start_openamika.sh" in text
+    assert 'export HF_TOKEN="hf_..."' in text
+    assert "brain/.env" in text
+    assert "Start_OpenAmika.bat" not in text and "Git Bash" not in text
+
+
+def test_bash_cd_quotes_spaces_and_shell_metacharacters(monkeypatch):
+    monkeypatch.setattr(core, "IS_WIN", False)
+    path = Path("/tmp/Amika's $folder")
+    assert shlex.split(core.cd_command(path, "bash")) == ["cd", "--", str(path)]
 
 
 # ---- the Hugging Face token ---------------------------------------------------------------------------------------

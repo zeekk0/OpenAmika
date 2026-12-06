@@ -25,6 +25,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
+LINUX = sys.platform == "linux"
+SUPPORTED = WINDOWS or LINUX
 ME = str(Path(sys.executable))
 
 
@@ -40,8 +42,9 @@ pw = _load("openamika_pet_window", ROOT / "speech" / "pet_window.py")
 
 
 def fresh_name():
-    """An event name of this test's own: never the real window's."""
-    return r"Local\OpenAmika-pet-test-" + uuid.uuid4().hex[:16]
+    """An IPC handle name of this test's own: never the real window's."""
+    prefix = r"Local\OpenAmika-pet-test-" if WINDOWS else "openamika-pet-test-"
+    return prefix + uuid.uuid4().hex[:16]
 
 
 class WhoMayAskTests(unittest.TestCase):
@@ -85,7 +88,8 @@ class WhichPythonTests(unittest.TestCase):
     def test_without_the_launcher_settings_then_the_default(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            default = root / "envs" / "brain" / "Scripts" / "python.exe"
+            default = (root / "envs" / "brain" / "Scripts" / "python.exe" if WINDOWS
+                       else root / "envs" / "brain" / "bin" / "python")
             self.assertEqual(pw.pet_python({}, root=root), default)                    # no settings.json
             (root / "settings.json").write_text("\ufeff" + json.dumps({"brain_python": "py311/python.exe"}), "utf-8")
             self.assertEqual(pw.pet_python({}, root=root), root / "py311" / "python.exe")   # a BOM, as Notepad saves
@@ -95,6 +99,42 @@ class WhichPythonTests(unittest.TestCase):
             for broken in ("{not json", "[]", json.dumps({"brain_python": ""}), json.dumps({"brain_python": None})):
                 (root / "settings.json").write_text(broken, "utf-8")
                 self.assertEqual(pw.pet_python({"AMIKA_PET_PYTHON": "  "}, root=root), default, broken)
+            # Explicit cross-platform fallback check (swap module's os binding so pathlib.Path stays native)
+            (root / "settings.json").unlink()
+            with mock.patch.object(pw, "os", SimpleNamespace(name="nt", environ=os.environ, path=os.path)):
+                self.assertEqual(pw.pet_python({}, root=root), root / "envs" / "brain" / "Scripts" / "python.exe")
+            with mock.patch.object(pw, "os", SimpleNamespace(name="posix", environ=os.environ, path=os.path)):
+                self.assertEqual(pw.pet_python({}, root=root), root / "envs" / "brain" / "bin" / "python")
+
+    def test_supported_platform_and_graphical_session(self):
+        with mock.patch.object(pw, "os", SimpleNamespace(name="nt", environ={})):
+            self.assertTrue(pw.supported({}))
+        with mock.patch.object(pw, "os", SimpleNamespace(name="posix", environ={})), \
+                mock.patch.object(pw.sys, "platform", "linux"):
+            self.assertTrue(pw.supported({"DISPLAY": ":0"}))
+            self.assertTrue(pw.supported({"WAYLAND_DISPLAY": "wayland-1"}))
+            self.assertTrue(pw.supported({"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-1"}))
+            self.assertFalse(pw.supported({}))
+            self.assertFalse(pw.supported({"DISPLAY": "", "WAYLAND_DISPLAY": ""}))
+        with mock.patch.object(pw, "os", SimpleNamespace(name="posix", environ={})), \
+                mock.patch.object(pw.sys, "platform", "darwin"):
+            self.assertFalse(pw.supported({"DISPLAY": ":0"}))
+
+    def test_has_pywebview_uses_platform_check_script(self):
+        asked = []
+
+        def run(command, **kwargs):
+            asked.append(command)
+            return SimpleNamespace(returncode=0)
+
+        with mock.patch.object(pw.subprocess, "run", run):
+            with mock.patch.object(pw.sys, "platform", "linux"):
+                self.assertTrue(pw.has_pywebview("/bin/py-linux", fresh=True))
+            with mock.patch.object(pw.sys, "platform", "win32"):
+                self.assertTrue(pw.has_pywebview("py-win.exe", fresh=True))
+        self.assertEqual(asked[0][2], pw.CHECK_LINUX)
+        self.assertIn("QtWebEngineWidgets", asked[0][2])
+        self.assertEqual(asked[1][2], pw.CHECK)
 
     def test_the_launcher_passes_its_own_python(self):
         launch = (ROOT / "launch.py").read_text("utf-8")
@@ -139,7 +179,16 @@ class NameTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
             self.assertEqual(pw.event_name(one), pet.instance_name(one))
             self.assertNotEqual(pw.event_name(one), pw.event_name(two))      # two installs: two windows
-            self.assertRegex(pw.event_name(one), r"^Local\\OpenAmika-pet-[0-9a-f]{16}$")
+            expected_re = r"^Local\\OpenAmika-pet-[0-9a-f]{16}$" if WINDOWS else r"^openamika-pet-[0-9a-f]{16}$"
+            self.assertRegex(pw.event_name(one), expected_re)
+            nt_os = SimpleNamespace(name="nt", path=os.path)
+            posix_os = SimpleNamespace(name="posix", path=os.path)
+            with mock.patch.object(pw, "os", nt_os), mock.patch.object(pet, "os", nt_os):
+                self.assertEqual(pw.event_name(one), pet.instance_name(one))
+                self.assertRegex(pw.event_name(one), r"^Local\\OpenAmika-pet-[0-9a-f]{16}$")
+            with mock.patch.object(pw, "os", posix_os), mock.patch.object(pet, "os", posix_os):
+                self.assertEqual(pw.event_name(one), pet.instance_name(one))
+                self.assertRegex(pw.event_name(one), r"^openamika-pet-[0-9a-f]{16}$")
             if WINDOWS:                                                      # C:\OpenAmika and c:\openamika are one
                 self.assertEqual(pw.event_name(one.upper()), pw.event_name(one.lower()))
 
@@ -198,15 +247,24 @@ class HandoverTests(unittest.TestCase):
 
 
 class OtherSystemsTests(unittest.TestCase):
-    def test_windows_only_and_harmless_elsewhere(self):
-        with mock.patch.object(pw, "os", SimpleNamespace(name="posix")):
+    def test_unsupported_systems_and_headless_linux_are_harmless(self):
+        posix_os = SimpleNamespace(name="posix", path=os.path, environ={})
+        with mock.patch.object(pw, "os", posix_os), mock.patch.object(pw.sys, "platform", "darwin"):
+            self.assertFalse(pw.supported())
             self.assertFalse(pw.running("anything"))
             self.assertEqual(pw.start("http://localhost:53000")["code"], "unsupported")
             self.assertEqual(pw.install()["code"], "unsupported")
             self.assertEqual(pw.close(), {"ok": True, "was_running": False})
 
+        with mock.patch.object(pw, "os", posix_os), mock.patch.object(pw.sys, "platform", "linux"):
+            self.assertFalse(pw.supported())
+            start_res = pw.start("http://localhost:53000")
+            self.assertEqual(start_res["code"], "unsupported")
+            self.assertIn("DISPLAY", start_res["reason"])
+            self.assertEqual(pw.install()["code"], "unsupported")
 
-@unittest.skipUnless(WINDOWS, "her desktop window is Windows-only")
+
+@unittest.skipUnless(SUPPORTED, "her desktop window is Windows and Linux only")
 class EventTests(unittest.TestCase):
     def setUp(self):
         self.name, self.handles = fresh_name(), []
@@ -281,17 +339,50 @@ class EventTests(unittest.TestCase):
                 thread.join(10)
         self.assertFalse(destroyed.is_set())
 
+    @unittest.skipUnless(LINUX, "Linux abstract Unix socket probes")
+    def test_linux_socket_ignores_non_close_probes(self):
+        handle, _ = self.claim()
+        destroyed = threading.Event()
+
+        class Window:
+            def destroy(window):
+                pet.release(self.handles)
+                del self.handles[:]
+                destroyed.set()
+
+        pet.close_when(Window(), handle)
+        # Running probes connect and disconnect without sending b"close": must NOT trigger shutdown
+        for _ in range(3):
+            self.assertTrue(pw.running(self.name))
+        self.assertFalse(destroyed.wait(0.3))
+        # Sending b"close" through pw.close() triggers shutdown and releases the abstract socket
+        self.assertEqual(pw.close(self.name, wait=10), {"ok": True, "was_running": True})
+        self.assertTrue(destroyed.wait(5))
+        self.assertFalse(pw.running(self.name))
+
 
 STUB = r'''
-import importlib.util, json, os, sys, time
-from ctypes import wintypes
+import importlib.util, json, os, signal, subprocess, sys, time
 
 spec = importlib.util.spec_from_file_location("pet_for_stub", os.environ["PET_STUB_PET"])
 pet = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pet)
 mode, name = os.environ["PET_STUB_MODE"], os.environ["PET_STUB_EVENT"]
+record = {"argv": sys.argv[1:], "pid": os.getpid(), "audio": os.environ.get("AMIKA_PET_AUDIO")}
+grandchild = None
+if mode in ("never_group", "deaf_group"):
+    ignore = mode == "deaf_group"
+    if ignore and os.name != "nt":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child_code = (
+        "import signal, time; "
+        + ("signal.signal(signal.SIGTERM, signal.SIG_IGN); " if ignore else "")
+        + "time.sleep(60)"
+    )
+    grandchild = subprocess.Popen([sys.executable, "-c", child_code])
+    record["grandchild_pid"] = grandchild.pid
 with open(os.environ["PET_STUB_SEEN"], "w", encoding="utf-8") as out:
-    json.dump({"argv": sys.argv[1:], "pid": os.getpid(), "audio": os.environ.get("AMIKA_PET_AUDIO")}, out)
+    json.dump(record, out)
 if mode == "missing":
     print("Her desktop pet needs pywebview.")
     sys.exit(2)
@@ -299,7 +390,7 @@ if mode == "gone":
     sys.exit(0)
 if mode == "crash":
     raise RuntimeError("no window today")
-if mode == "never":
+if mode in ("never", "never_group"):
     time.sleep(60)
     sys.exit(0)
 held, already = pet.claim_instance(name)
@@ -307,15 +398,39 @@ if already:
     print("Her desktop pet window is already open.")
     sys.exit(0)
 ready = None if mode == "slow" else pet.page_alive(name)
-if mode == "deaf":
+if mode in ("deaf", "deaf_group"):
     time.sleep(60)                               # does not listen to "close now"
-else:
+elif os.name == "nt":
+    from ctypes import wintypes
     pet._kernel32().WaitForMultipleObjects(1, (wintypes.HANDLE * 1)(held), False, 60000)
+else:
+    held.settimeout(0.25)
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        try:
+            conn, _ = held.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            break
+        data = b""
+        try:
+            conn.settimeout(0.2)
+            data = conn.recv(64)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        if b"close" in data:
+            break
 pet.release([held, ready])
 '''
 
 
-@unittest.skipUnless(WINDOWS, "her desktop window is Windows-only")
+@unittest.skipUnless(SUPPORTED, "her desktop window is Windows and Linux only")
 class StartTests(unittest.TestCase):
     """pet_window.start() and close() against a stub of her window (this Python, no pywebview)."""
 
@@ -334,13 +449,15 @@ class StartTests(unittest.TestCase):
     def clean(self):
         child, pw._child = pw._child, None
         if child is not None and child.poll() is None:
-            pw._kill_tree(child.pid)
+            pw._kill_tree(child.pid, child)
             child.wait(20)
         pw.forget_pywebview()
 
     def start(self, mode, wait=30.0, **options):
         env = {"PET_STUB_MODE": mode, "PET_STUB_EVENT": self.name, "PET_STUB_SEEN": str(self.seen_path),
                "PET_STUB_PET": str(ROOT / "pet.py"), "PYTHONDONTWRITEBYTECODE": "1"}
+        if LINUX:
+            env["DISPLAY"] = os.environ.get("DISPLAY") or ":99"
         with mock.patch.dict(os.environ, env):
             return pw.start("http://localhost:53000", python=ME, script=self.stub, name=self.name, wait=wait,
                             log=self.log, **options)
@@ -415,9 +532,9 @@ class StartTests(unittest.TestCase):
         killed = []
         real = pw._kill_tree
 
-        def kill(pid):
+        def kill(pid, proc=None):
             killed.append(pid)
-            real(pid)
+            real(pid, proc)
 
         with mock.patch.object(pw, "_kill_tree", kill):
             answer = self.start("never", wait=1.0)
@@ -426,8 +543,35 @@ class StartTests(unittest.TestCase):
         self.assertEqual(len(killed), 1)
         self.assertIsNone(pw._child)
 
+    @unittest.skipUnless(LINUX, "POSIX process-group teardown")
+    def test_posix_process_group_teardown_on_timeout_and_close(self):
+        def pid_gone(pid, timeout=5.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if not pet._pid_alive(pid, None):
+                    return True
+                time.sleep(0.05)
+            return False
+
+        # Timeout path: stub + grandchild in new session terminated via SIGTERM to process group
+        answer = self.start("never_group", wait=0.8)
+        self.assertFalse(answer["ok"])
+        info = self.seen()
+        self.assertTrue(pid_gone(info["pid"]))
+        self.assertTrue(pid_gone(info["grandchild_pid"]))
+
+        # Close path on deaf SIGTERM-ignoring stub + grandchild: escalates to SIGKILL on process group
+        self.assertEqual(self.start("deaf_group"), {"ok": True})
+        info = self.seen()
+        self.assertEqual(pw.close(self.name, wait=0.4), {"ok": True, "was_running": True})
+        self.assertFalse(pw.running(self.name))
+        self.assertTrue(pid_gone(info["pid"]))
+        self.assertTrue(pid_gone(info["grandchild_pid"]))
+
     def test_before_anything_starts(self):
-        with mock.patch.object(pw.subprocess, "Popen", side_effect=AssertionError("nothing may start")):
+        env = {"DISPLAY": os.environ.get("DISPLAY") or ":99"} if LINUX else {}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(pw.subprocess, "Popen", side_effect=AssertionError("nothing may start")):
             missing = pw.start("http://localhost:53000", python=self.tmp / "nope.exe", script=self.stub,
                                name=self.name, log=self.log)
             self.assertEqual(missing["code"], "no_python")
@@ -455,7 +599,7 @@ class Pip:
         return SimpleNamespace(returncode=self.code)
 
 
-@unittest.skipUnless(WINDOWS, "her desktop window is Windows-only")
+@unittest.skipUnless(SUPPORTED, "her desktop window is Windows and Linux only")
 class InstallTests(unittest.TestCase):
     """The page's "Install and open": pip into the Python that opens her window (pip itself is played)."""
 
@@ -467,7 +611,8 @@ class InstallTests(unittest.TestCase):
         self.addCleanup(pw.forget_pywebview)
 
     def install(self, pip, python=ME):
-        with mock.patch.object(pw.subprocess, "run", pip):
+        env = {"DISPLAY": os.environ.get("DISPLAY") or ":99"} if LINUX else {}
+        with mock.patch.dict(os.environ, env), mock.patch.object(pw.subprocess, "run", pip):
             return pw.install(python=python, log=self.log)
 
     def failed(self, pip):
@@ -550,8 +695,11 @@ class Window:
     is_local = staticmethod(pw.is_local)
 
     def __init__(self, ns):
-        self.ns, self.calls, self.open, self.installed = ns, [], False, True
+        self.ns, self.calls, self.open, self.installed, self.is_supported = ns, [], False, True, True
         self.start_answer, self.close_answer = {"ok": True}, None
+
+    def supported(self):
+        return self.is_supported
 
     def pet_python(self):
         return Path("python.exe")
@@ -668,7 +816,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         for ask in (Ask(client="192.168.1.20", host="192.168.1.5:53000"), Ask(x_forwarded_for="100.64.0.2"),
                     Ask(tailscale_user_login="someone@example.com"), Ask(host="evil.example:53000")):
             self.assertEqual(await self.ns["pet_state"](ask), {"supported": True, "local": False})
-        self.ns["os"].name = "posix"
+        self.window.is_supported = False
         self.assertEqual(await self.ns["pet_state"](Ask()), {"supported": False, "local": True})
 
     async def test_only_her_own_page_on_this_pc_may_ask(self):

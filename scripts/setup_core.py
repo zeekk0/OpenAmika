@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: MIT
 """Set up OpenAmika's core on this PC: her brain, her ears (speech recognition), her memory (the embedder) and her eyes
 (the camera), with the models they load, settings.json and brain/.env. Her voice and her Live2D model come next, from
-scripts/setup_tts.py. Windows runs this through scripts/setup_windows.ps1, which finds Python 3.11 first.
+scripts/setup_tts.py. The Windows and Linux wrappers find Python 3.11 first.
 
     powershell -ExecutionPolicy Bypass -File scripts\\setup_windows.ps1   # Windows (finds Python 3.11, runs this)
+    ./scripts/setup_linux.sh                                            # Linux
     py -3.11 scripts\\setup_core.py                                      # the same, by hand
     ... --cpu            no NVIDIA GPU: CPU builds (speech recognition and memory run on the CPU, slower)
     ... --vision on|off  her eyes (the camera): auto (default) installs them when the GPU has 16 GB or more
@@ -57,6 +58,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -68,7 +70,7 @@ from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import setup_tts as base  # noqa: E402  (shared helpers: run, pip, Steps, the summary rows)
-from setup_tts import ROWS, IS_MAC, IS_WIN, SetupError, log, long_folder_warning, row, too_long_hint  # noqa: E402
+from setup_tts import ROWS, IS_LINUX, IS_MAC, IS_WIN, SetupError, log, long_folder_warning, row, too_long_hint  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 ENVS = ROOT / "envs"
@@ -150,7 +152,9 @@ print("PROBE " + json.dumps({"ok": out, "bad": bad, "broken": broken}))
 def rel(path: Path) -> str:
     """A path as settings.json and the messages write it: relative to this folder when it is inside it."""
     try:
-        return str(path.resolve().relative_to(ROOT))
+        # A POSIX venv's bin/python often points outside the checkout. The
+        # symlink's own path is what starts Python inside that environment.
+        return str(Path(os.path.abspath(path)).relative_to(ROOT))
     except ValueError:
         return str(path)
 
@@ -271,15 +275,15 @@ def zip_outer(root: Path) -> Optional[Path]:
 
 
 def caller_dir() -> Path:
-    """The folder of the window that started the setup: setup_windows.ps1 passes it in OPENAMIKA_CALLER_DIR (it
-    changes into this folder before it runs Python), else the current folder."""
-    given = os.environ.get("OPENAMIKA_CALLER_DIR", "").strip()
+    """The setup wrapper's original working directory, else the current folder."""
+    given = os.environ.get("OPENAMIKA_CALLER_DIR")
     return Path(given) if given else Path.cwd()
 
 
 def caller_shell() -> str:
-    """'cmd', 'bash' (Git Bash / MSYS) or 'powershell' (the default): which form of cd the summary prints.
-    setup_windows.ps1 passes the name of the program that started it in OPENAMIKA_CALLER_SHELL."""
+    """The caller's shell, used for copyable commands in the summary."""
+    if not IS_WIN:
+        return "bash"
     given = os.environ.get("OPENAMIKA_CALLER_SHELL", "").strip().lower()
     if given.startswith("cmd"):
         return "cmd"
@@ -293,6 +297,8 @@ def cd_command(root: Path, shell: str) -> str:
     if shell == "cmd":
         return f'cd /d "{root}"'
     if shell == "bash":
+        if not IS_WIN:
+            return f"cd -- {shlex.quote(str(root))}"
         text = str(root).replace("\\", "/")
         if len(text) > 1 and text[1] == ":":
             text = "/" + text[0].lower() + text[2:]
@@ -317,7 +323,7 @@ def folder_notes(root: Path, caller: Path, shell: str) -> tuple[list[str], str]:
             notes.append(f"Your window is in {caller}, not in the OpenAmika folder: run {cd} before the next commands.")
     elif outer is not None:
         cd = cd_command(root, shell)
-    if shell == "bash":
+    if IS_WIN and shell == "bash":
         notes.append("This window is Git Bash: run the next commands in PowerShell instead (in the OpenAmika folder, "
                      "right-click an empty spot and choose Open in Terminal).")
     return notes, cd
@@ -372,8 +378,9 @@ def ask_hf_token(args: argparse.Namespace, ask=None, check=None) -> tuple[str, s
     if token:
         return "OK ", f"from {where}: the model downloads run at full speed"
     if args.check or args.no_token_prompt or not console_input():
+        export = '$env:HF_TOKEN = "hf_..."' if IS_WIN else 'export HF_TOKEN="hf_..."'
         return "-- ", (f"none (optional: Hugging Face may throttle the downloads without one; make a free Read token at "
-                       f"{HF_TOKEN_PAGE} and set $env:HF_TOKEN = \"hf_...\" before the setup)")
+                       f"{HF_TOKEN_PAGE} and run {export} before the setup)")
     print("\n[setup] Optional: a free Hugging Face token makes the model downloads much faster (without one,\n"
           "        Hugging Face can slow them to about 50 KB/s). Make one at " + HF_TOKEN_PAGE + "\n"
           "        (Create new token, type Read), copy it, paste it here (right-click or Ctrl+V: it stays hidden)\n"
@@ -436,11 +443,10 @@ def make_env(folder: Path, base_py: list[str]) -> tuple[Path, str]:
     else:
         clear = folder.is_dir() and any(folder.iterdir())
     folder.parent.mkdir(parents=True, exist_ok=True)
-    base.run(base_py + ["-m", "venv", *(["--clear"] if clear else []), str(folder)])
+    base.create_venv(base_py, folder, clear)
     vpy = env_python(folder)
     if not base.pip_works(vpy):
-        raise SetupError(f"{rel(folder)} was created without pip" +
-                         (" (Debian/Ubuntu: sudo apt install python3.11-venv)" if sys.platform.startswith("linux") else ""))
+        raise SetupError(f"{rel(folder)} was created without pip" + base.venv_hint(base.py_version(base_py)))
     base.run([str(vpy), "-m", "pip", "install", "--disable-pip-version-check", "-q", "-U", "pip", "wheel"])
     v = base.py_version([str(vpy)]) or (0, 0, 0)
     return vpy, f"Python {'.'.join(map(str, v))}, {'created again' if clear else 'created'}"
@@ -709,7 +715,7 @@ def ensure_settings(device: str, vision_on: bool, args: argparse.Namespace) -> N
             raise SetupError("settings.json is not created yet: run this script without --check")
         cfg = settings_from_example(device, vision_on)
         path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        row("OK ", "settings.json", f"created from settings.example.json (interpreters in envs\\, speech on "
+        row("OK ", "settings.json", f"created from settings.example.json (interpreters in {rel(ENVS)}, speech on "
                                     f"{cfg['speech_device']}, vision {'on' if vision_on else 'off'})")
         return
     try:
@@ -736,7 +742,7 @@ def ensure_settings(device: str, vision_on: bool, args: argparse.Namespace) -> N
         if key == "vision.python" and not vision_on and not made.is_file():
             raise SetupError("settings.json turns her eyes on (\"vision\": {\"enabled\": true}), but they are not "
                              "installed: run this script with --vision on, or set \"enabled\": false there")
-        inside = given.resolve().is_relative_to(ENVS.resolve())
+        inside = Path(os.path.abspath(given)).is_relative_to(ENVS)
         if inside and not made.is_file():
             waiting.append(f"{value} (see the {row_name} row)")   # not made yet: that environment's row says why
         else:
@@ -825,7 +831,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 base_py, v = base.find_base_python(args.python)
                 row("OK ", "Python", f"{'.'.join(map(str, v))} ({' '.join(base_py)})")
             except SetupError as e:
-                row("!! ", "Python", str(e) if args.python else PYTHON_NEEDED)
+                row("!! ", "Python", PYTHON_NEEDED if IS_WIN and not args.python else str(e))
                 steps.failed.append("Python")
         gpu = None if args.cpu else gpu_info()
         device = "mac" if IS_MAC and not args.cpu else ("cuda" if gpu else "cpu")
@@ -875,11 +881,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     bad = rc != 0 or any(m.strip() == "!!" for m, _, _ in ROWS)
     print("=" * 78)
     brain_py = rel(env_python(ENVS / "brain"))
+    setup = "./scripts/setup_linux.sh" if IS_LINUX else "this script"
     for note in notes:
         print(note)
     if bad:
-        print("Fix the !! lines above and run this script again (finished steps are skipped)." if not args.check else
-              "Not ready: run this script without --check to install what is missing.")
+        print(f"Fix the !! lines above and run {setup} again (finished steps are skipped)." if not args.check else
+              f"Not ready: run {setup} without --check to install what is missing.")
         if cd:
             print(f"  (from her folder: {cd})")
     elif args.check:
@@ -887,7 +894,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     else:
         voice = f"{brain_py} {os.path.join('scripts', 'setup_tts.py')}"
         # PowerShell runs nothing from the current folder without .\ (cmd accepts it as well)
-        start = ".\\Start_OpenAmika.bat" if IS_WIN else f"{brain_py} launch.py"
+        start = ".\\Start_OpenAmika.bat" if IS_WIN else "./start_openamika.sh" if IS_LINUX else f"{brain_py} launch.py"
         pad = max(len(voice), len(start), len(cd)) + 3
         print("Done. Next:")
         if cd:

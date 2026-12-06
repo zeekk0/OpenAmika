@@ -4803,8 +4803,9 @@ async def pet_state(request: Request):
     """What the Use page's "Desktop pet" button needs. session: who holds her dialog session now ("pet", "page")."""
     client = getattr(request, "client", None)
     local = pet_window.is_local(getattr(client, "host", None), request.headers)
-    if os.name != "nt" or not local:
-        return {"supported": os.name == "nt", "local": local}
+    supported = pet_window.supported()
+    if not supported or not local:
+        return {"supported": supported, "local": local}
     return {"supported": True, "local": True, "running": pet_window.running(),
             "installed": await asyncio.to_thread(pet_window.has_pywebview, pet_window.pet_python()),
             "session": _dialog_owner if _dialog_active else None}

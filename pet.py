@@ -1,41 +1,48 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 MekaHime Inc.
 # SPDX-License-Identifier: MIT
-"""OpenAmika's desktop pet: her Live2D stage alone, in a transparent, always-on-top window on your desktop (Windows).
+"""OpenAmika's desktop pet: her Live2D stage alone, in a transparent, always-on-top window on your desktop (Windows and Linux).
 
-    envs\\brain\\Scripts\\python.exe pet.py           her window, for the OpenAmika that runs from this folder
+    envs\\brain\\Scripts\\python.exe pet.py           her window on Windows, for the OpenAmika that runs from this folder
+    envs/brain/bin/python pet.py                    her window on Linux
     ... --url http://localhost:53000                another address (default: settings.json "chat_port")
-    python launch.py --pet, Start_OpenAmika_Pet.bat start everything, then this window instead of the browser page
+    python launch.py --pet, Start_OpenAmika_Pet.bat, ./start_openamika_pet.sh
+                                                    start everything, then this window instead of the browser page
     the Use page's "Desktop pet" button             the same window, opened from the web UI (she moves there and back)
 
 The window is the Use page with ?pet=1 (her stage alone, on a transparent page: ui/use.js "desktop pet") in Microsoft
-Edge WebView2, through pywebview, which is optional:
+Edge WebView2 on Windows or Qt6 WebEngine (Chromium) on Linux, through pywebview, which is optional:
 
-    envs\\brain\\Scripts\\python.exe -m pip install -r brain\\requirements-pet.txt
+    envs\\brain\\Scripts\\python.exe -m pip install -r brain\\requirements-pet.txt   (Windows)
+    envs/brain/bin/python -m pip install -r brain/requirements-pet.txt              (Linux)
 
 Drag her to move the window; the mouse wheel over her makes it bigger or smaller; hover over her for the bar (power,
 microphone, full page, close). Her voice and your microphone use the page's dialog socket, one session at a time: the
 "full page" button closes this window before it opens the page in your browser. The window may use the microphone for
-its own page only. Its position and size are kept in logs\\pet-window\\window.json, next to its own WebView2 profile
-(logs\\pet-window\\webview). Exit code 0 when the window was closed; 1 when OpenAmika does not answer at the
-address (or the window failed); 2 without pywebview, WebView2 or Windows.
+its own page only. Its position and size are kept in logs/pet-window/window.json, next to its own webview profile
+(logs/pet-window/webview). Exit code 0 when the window was closed; 1 when OpenAmika does not answer at the address (or
+the window failed); 2 without pywebview, WebView2/Qt6 WebEngine, or a graphical session.
 
 The web UI opens and closes this window too: the Use page's "Desktop pet" button and its "Bring her back here"
-(speech/pet_window.py). While the window lives it holds a named Windows event (instance_name()). The event existing
-says "her window is open": a second start finds it and leaves at once, with exit code 0. Setting the event closes
-the window. A second event, "<name>-ready", appears when her page in the window has asked for its hand-over: --power
-and --mic are what the page that sent her here had on, and her page in the window switches the same on, once (nothing
-of it travels in the address). --close-with PID closes the window when that process ends: the server that opened it.
+(speech/pet_window.py). While the window lives it holds a named Windows event on Windows or an abstract Unix socket on
+Linux (instance_name()). That handle existing says "her window is open": a second start finds it and leaves at once,
+with exit code 0. Setting the event (Windows) or sending b"close" (Linux) closes the window. A second handle,
+"<name>-ready", appears when her page in the window has asked for its hand-over: --power and --mic are what the page
+that sent her here had on, and her page in the window switches the same on, once (nothing of it travels in the
+address). --close-with PID closes the window when that process ends: the server that opened it.
 """
 from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import json
 import os
+import socket
 import sys
 import threading
+import time
 import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -73,12 +80,14 @@ def pet_url(base: str) -> str:
 
 
 def instance_name(root=ROOT) -> str:
-    """The name of the Windows event this window holds while it is open (speech/pet_window.py event_name(): keep the
-    two the same). The web UI asks "is her window open?" by looking for it, and closes the window by setting it. One
-    per OpenAmika folder, so two installs on one PC do not see each other's window; "Local" keeps it inside this
-    Windows session."""
+    """The name of the Windows event or Linux abstract socket this window holds while it is open (speech/pet_window.py
+    event_name(): keep the two the same). The web UI asks "is her window open?" by looking for it, and closes the window
+    through it. One per OpenAmika folder, so two installs on one PC do not see each other's window."""
     key = os.path.normcase(str(Path(root).resolve()))
-    return r'Local\OpenAmika-pet-' + hashlib.sha1(key.encode('utf-8')).hexdigest()[:16]
+    digest = hashlib.sha1(key.encode('utf-8')).hexdigest()[:16]
+    if os.name == 'nt':
+        return r'Local\OpenAmika-pet-' + digest
+    return 'openamika-pet-' + digest
 
 
 def same_origin(url: str, base: str) -> bool:
@@ -222,61 +231,186 @@ def _kernel32():
     return _DLLS['kernel32']
 
 
+def _proc_stat(pid: int) -> tuple[bytes, int] | None:
+    """(state, starttime_jiffies) from /proc/<pid>/stat on Linux, or None when the process is gone."""
+    try:
+        raw = Path(f'/proc/{int(pid)}/stat').read_bytes()
+        after = raw[raw.rfind(b')') + 2:].split()
+        return after[0], int(after[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _pid_alive(pid: int, start: int | None) -> bool:
+    """True while Linux process `pid` with its original start jiffies is alive and not a zombie."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    stat = _proc_stat(pid)
+    if stat is None or stat[0] == b'Z':
+        return False
+    return start is None or stat[1] == start
+
+
+def _drain_socket(sock: socket.socket) -> None:
+    """Accept and immediately close liveness probes on a Linux abstract socket until it is closed."""
+    sock.settimeout(0.5)
+    while True:
+        try:
+            conn, _ = sock.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
 def claim_instance(name: str) -> tuple:
-    """(handle, already). The handle is the named event that says "her window is open" for as long as this process
-    holds it. already is True when another window of this OpenAmika holds it (the handle is None: leave). When
-    Windows refuses the event for any other reason the window opens all the same, unseen by the web UI's button."""
-    k32 = _kernel32()
-    ctypes.set_last_error(0)
-    handle = k32.CreateEventW(None, True, False, name)              # manual reset, not set
-    error = ctypes.get_last_error()
-    if handle and error == ERROR_ALREADY_EXISTS:
-        k32.CloseHandle(handle)
-        return None, True
-    if not handle:
-        return None, error == ERROR_ACCESS_DENIED                   # held by a window started as administrator
-    return handle, False
+    """(handle, already). The handle is the named event (Windows) or abstract Unix socket (Linux) that says "her window
+    is open" for as long as this process holds it. already is True when another window of this OpenAmika holds it (the
+    handle is None: leave). When the OS refuses the handle for any other reason the window opens all the same."""
+    if os.name == 'nt':
+        k32 = _kernel32()
+        ctypes.set_last_error(0)
+        handle = k32.CreateEventW(None, True, False, name)              # manual reset, not set
+        error = ctypes.get_last_error()
+        if handle and error == ERROR_ALREADY_EXISTS:
+            k32.CloseHandle(handle)
+            return None, True
+        if not handle:
+            return None, error == ERROR_ACCESS_DENIED                   # held by a window started as administrator
+        return handle, False
+    if sys.platform == 'linux':
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind('\0' + name)
+            sock.listen(16)
+        except OSError as error:
+            sock.close()
+            if error.errno == errno.EADDRINUSE:
+                return None, True
+            return None, False
+        return sock, False
+    return None, False
 
 
 def page_alive(name: str):
-    """The second event, "<name>-ready": her page in this window is alive. Returns its handle (None: refused)."""
-    return _kernel32().CreateEventW(None, True, True, name + READY) or None
+    """The second handle, "<name>-ready": her page in this window is alive. Returns its handle (None: refused)."""
+    if os.name == 'nt':
+        return _kernel32().CreateEventW(None, True, True, name + READY) or None
+    if sys.platform == 'linux':
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind('\0' + name + READY)
+            sock.listen(16)
+        except OSError:
+            sock.close()
+            return None
+        threading.Thread(target=_drain_socket, args=(sock,), name='pet-ready', daemon=True).start()
+        return sock
+    return None
 
 
 def close_when(window, event, pid=None, closing=None) -> None:
-    """Close the window when `event` is set (the web UI's "Bring her back here") or when the process `pid` ends (the
+    """Close the window when `event` fires (the web UI's "Bring her back here") or when the process `pid` ends (the
     server that opened this window has stopped: she goes with it). A daemon thread does the waiting; `closing`
     (a threading.Event) tells it that the window is on its way out by itself."""
-    from ctypes import wintypes
-    k32 = _kernel32()
-    handles = [event] if event else []
-    process = k32.OpenProcess(SYNCHRONIZE, False, int(pid)) if pid else None
-    if process:
-        handles.append(process)
-    if not handles:
-        return
+    if os.name == 'nt':
+        from ctypes import wintypes
+        k32 = _kernel32()
+        handles = [event] if event else []
+        process = k32.OpenProcess(SYNCHRONIZE, False, int(pid)) if pid else None
+        if process:
+            handles.append(process)
+        if not handles:
+            return
 
-    def watch():
-        array = (wintypes.HANDLE * len(handles))(*handles)
-        result = k32.WaitForMultipleObjects(len(handles), array, False, INFINITE)
-        if result >= len(handles) or (closing is not None and closing.is_set()):
-            return                               # the wait failed, or the window is closing already
+        def watch():
+            array = (wintypes.HANDLE * len(handles))(*handles)
+            result = k32.WaitForMultipleObjects(len(handles), array, False, INFINITE)
+            if result >= len(handles) or (closing is not None and closing.is_set()):
+                return                               # the wait failed, or the window is closing already
+            try:
+                window.destroy()
+            except Exception as error:
+                print(f'pet: could not close the window ({type(error).__name__}: {error})', file=sys.stderr)
+
+        threading.Thread(target=watch, name='pet-close', daemon=True).start()
+        return
+    if sys.platform != 'linux' or (not event and not pid):
+        return
+    watch_pid = int(pid) if pid else None
+    stat = _proc_stat(watch_pid) if watch_pid else None
+    watch_start = stat[1] if stat else None
+
+    def destroy_once():
+        if closing is not None and closing.is_set():
+            return
         try:
             window.destroy()
         except Exception as error:
             print(f'pet: could not close the window ({type(error).__name__}: {error})', file=sys.stderr)
 
-    threading.Thread(target=watch, name='pet-close', daemon=True).start()
+    def watch_linux():
+        if event is not None:
+            event.settimeout(0.25)
+        while closing is None or not closing.is_set():
+            if watch_pid is not None and not _pid_alive(watch_pid, watch_start):
+                destroy_once()
+                return
+            if event is None:
+                time.sleep(0.25)
+                continue
+            try:
+                conn, _ = event.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            data = b''
+            try:
+                conn.settimeout(0.2)
+                data = conn.recv(64)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            if b'close' in data:
+                destroy_once()
+                return
+
+    threading.Thread(target=watch_linux, name='pet-close', daemon=True).start()
 
 
 def release(handles) -> None:
-    """The window has gone: drop its events at once, so "her window is open" is false before anyone looks again (the
-    browser page that "full page" opens asks right away). Setting each first wakes close_when's thread."""
-    k32 = _kernel32()
+    """The window has gone: drop its handles at once, so "her window is open" is false before anyone looks again (the
+    browser page that "full page" opens asks right away). On Windows, setting each first wakes close_when's thread."""
+    if os.name == 'nt':
+        k32 = _kernel32()
+        for handle in handles:
+            if handle:
+                k32.SetEvent(handle)
+                k32.CloseHandle(handle)
+        return
     for handle in handles:
         if handle:
-            k32.SetEvent(handle)
-            k32.CloseHandle(handle)
+            try:
+                handle.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                handle.close()
+            except OSError:
+                pass
 
 
 def _system_scale() -> float:
@@ -444,6 +578,8 @@ class PetApi:
         self._base = base
         self._window = None
         self._hwnd = None
+        self._zoom_qt = None
+        self._zoomer = None
         self._open_page = False
         self._handover = {'power': bool(power), 'mic': bool(mic)}
         if voice_output is not None:
@@ -497,6 +633,13 @@ class PetApi:
 
     def zoom(self, factor):
         """Make the window bigger or smaller around her feet, within her screen's work area."""
+        try:
+            factor = float(factor)
+        except (TypeError, ValueError):
+            return
+        if self._zoom_qt is not None:
+            self._zoom_qt(factor)
+            return
         if not self._hwnd:
             return
         from ctypes import wintypes
@@ -514,10 +657,6 @@ class PetApi:
         if user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(info)):   # MONITOR_DEFAULTTONEAREST
             max_height = info.rcWork.bottom - info.rcWork.top
         scale = (user32.GetDpiForWindow(hwnd) or 96) / 96
-        try:
-            factor = float(factor)
-        except (TypeError, ValueError):
-            return
         left, top, width, height = zoomed((rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top), factor,
                                           (round(MIN_SIZE[0] * scale), round(MIN_SIZE[1] * scale)), max_height)
         user32.SetWindowPos(hwnd, None, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE)
@@ -578,6 +717,93 @@ def prepare(window, api: PetApi, base: str, size: tuple) -> None:
     form.webview.CoreWebView2InitializationCompleted += on_ready
 
 
+def placed_linux(geo: dict | None) -> dict:
+    """The geometry to open with on Linux (Qt logical px): the saved one while its centre is on a screen, else the
+    default size at the bottom right of the primary screen's available geometry."""
+    from qtpy.QtWidgets import QApplication
+    app = QApplication.instance()
+    screens = app.screens() if app else []
+    if geo and screens:
+        cx, cy = geo['x'] + geo['width'] // 2, geo['y'] + geo['height'] // 2
+        if any(s.geometry().contains(cx, cy) for s in screens):
+            return geo
+    width, height = DEFAULT_SIZE
+    primary = app.primaryScreen() if app else None
+    if primary is not None:
+        work = primary.availableGeometry()
+        return {'x': work.x() + work.width() - width - MARGIN, 'y': work.y() + work.height() - height - MARGIN,
+                'width': width, 'height': height}
+    return {'x': None, 'y': None, 'width': width, 'height': height}
+
+
+def prepare_linux(window, api: PetApi, base: str, saved_geo: dict | None, saver: GeometrySaver) -> None:
+    """pywebview's before_show on Linux (Qt6 WebEngine, UI thread): true transparency, frameless + always-on-top,
+    logical placement, strict same-origin microphone permission, and thread-safe main-thread zoom."""
+    from qtpy import QtCore
+    from qtpy.QtGui import QColor
+    from qtpy.QtWebEngineWidgets import QWebEnginePage
+    from qtpy.QtWidgets import QApplication, QWidget
+
+    form = window.native
+    flags = form.windowFlags() | QtCore.Qt.WindowType.FramelessWindowHint | QtCore.Qt.WindowType.WindowStaysOnTopHint
+    form.setWindowFlags(flags)
+    form.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+    view = form.webview
+    view.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+    view.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+    view.setStyleSheet('background: transparent;')
+    page = view.page()
+    page.setBackgroundColor(QColor(0, 0, 0, 0))
+
+    geo = placed_linux(saved_geo)
+    form.resize(geo['width'], geo['height'])
+    if geo['x'] is not None and geo['y'] is not None:
+        form.move(geo['x'], geo['y'])
+    with saver.lock:
+        saver.geo.update(geo)
+
+    # pywebview's default WebPage handler grants mic/camera to every origin; replace with strict same-origin mic only.
+    try:
+        page.featurePermissionRequested.disconnect(page.onFeaturePermissionRequested)
+    except (AttributeError, TypeError, RuntimeError):
+        pass
+
+    def on_permission(origin, feature):
+        granted = feature == QWebEnginePage.Feature.MediaAudioCapture and same_origin(origin.toString(), base)
+        policy = (QWebEnginePage.PermissionPolicy.PermissionGrantedByUser if granted
+                  else QWebEnginePage.PermissionPolicy.PermissionDeniedByUser)
+        page.setFeaturePermission(origin, feature, policy)
+
+    form._pet_on_permission = on_permission
+    page.featurePermissionRequested.connect(on_permission)
+
+    if any(api._handover.get('audio', {}).values()):
+        try:
+            from qtpy.QtWebEngineCore import QWebEnginePermission
+            perm = page.profile().queryPermission(
+                QtCore.QUrl(base), QWebEnginePermission.PermissionType.MediaAudioCapture)
+            if perm.isValid():
+                perm.grant()
+        except Exception:
+            pass
+
+    class _QtZoomer(QtCore.QObject):
+        trigger = QtCore.Signal(float)
+
+    zoomer = _QtZoomer(form)
+
+    def apply_zoom(factor: float):
+        rect = (form.x(), form.y(), form.width(), form.height())
+        screen = QWidget.screen(form) or QApplication.primaryScreen()
+        max_height = screen.availableGeometry().height() if screen else rect[3]
+        left, top, width, height = zoomed(rect, factor, MIN_SIZE, max_height)
+        form.setGeometry(left, top, width, height)
+
+    zoomer.trigger.connect(apply_zoom, QtCore.Qt.ConnectionType.QueuedConnection)
+    api._zoomer = zoomer
+    api._zoom_qt = zoomer.trigger.emit
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--url', help='the web UI address (default: http://localhost:<settings.json chat_port>)')
@@ -588,26 +814,43 @@ def main(argv=None) -> int:
                     help='preserve whether spoken replies were enabled in the page')
     ap.add_argument('--close-with', type=int, metavar='PID', help='close the window when this process ends')
     args = ap.parse_args(argv)
-    if os.name != 'nt':
-        print('Her desktop pet window is Windows-only for now: open the page in your browser instead.', file=sys.stderr)
+    is_linux = sys.platform == 'linux'
+    if os.name != 'nt' and not is_linux:
+        print('Her desktop pet window is supported on Windows and Linux only: open the page in your browser instead.',
+              file=sys.stderr)
+        return 2
+    if is_linux and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+        print('Her desktop pet window needs a graphical session (DISPLAY or WAYLAND_DISPLAY).', file=sys.stderr)
         return 2
     try:
         import webview
     except ImportError:
+        launcher = './start_openamika.sh' if is_linux else 'Start_OpenAmika.bat'
         print('Her desktop pet window needs pywebview, which is not installed in this Python. Install it once:\n'
               f'    "{sys.executable}" -m pip install -r {REQUIREMENTS}\n'
-              '(from this folder; Start_OpenAmika.bat opens the page in your browser meanwhile)', file=sys.stderr)
+              f'(from this folder; {launcher} opens the page in your browser meanwhile)', file=sys.stderr)
         return 2
+    if is_linux:
+        try:
+            import qtpy  # noqa: F401
+            from qtpy import QtWebEngineWidgets  # noqa: F401
+        except ImportError:
+            print('Her desktop pet window on Linux needs PyQt6-WebEngine and qtpy. Install them once:\n'
+                  f'    "{sys.executable}" -m pip install -r {REQUIREMENTS}\n'
+                  '(from this folder; ./start_openamika.sh opens the page in your browser meanwhile)', file=sys.stderr)
+            return 2
     base = (args.url or chat_url(ROOT / 'settings.json')).rstrip('/')
     if not reachable(base):
-        print(f'OpenAmika is not answering at {base}: start her first (Start_OpenAmika_Pet.bat opens this window '
+        pet_launcher = './start_openamika_pet.sh' if is_linux else 'Start_OpenAmika_Pet.bat'
+        print(f'OpenAmika is not answering at {base}: start her first ({pet_launcher} opens this window '
               'when she is up), or pass --url.', file=sys.stderr)
         return 1
-    list(webview.screens)            # a lazy property: this loads pywebview's Windows backend, and webview.renderer
-    if webview.renderer != 'edgechromium':          # without WebView2 pywebview falls back to Internet Explorer
-        print('Her desktop pet window needs the Microsoft Edge WebView2 Runtime (part of Windows 11; for Windows 10: '
-              'https://developer.microsoft.com/microsoft-edge/webview2/).', file=sys.stderr)
-        return 2
+    if os.name == 'nt':
+        list(webview.screens)        # a lazy property: this loads pywebview's Windows backend, and webview.renderer
+        if webview.renderer != 'edgechromium':      # without WebView2 pywebview falls back to Internet Explorer
+            print('Her desktop pet window needs the Microsoft Edge WebView2 Runtime (part of Windows 11; for Windows 10: '
+                  'https://developer.microsoft.com/microsoft-edge/webview2/).', file=sys.stderr)
+            return 2
     name = instance_name()
     held, already = claim_instance(name)
     if already:
@@ -615,7 +858,9 @@ def main(argv=None) -> int:
         return 0
     handles, closing = [held], threading.Event()
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    geo = placed(load_geometry(GEOMETRY))
+    saved_geo = load_geometry(GEOMETRY)
+    geo = placed(saved_geo) if os.name == 'nt' else (
+        saved_geo or {'x': None, 'y': None, 'width': DEFAULT_SIZE[0], 'height': DEFAULT_SIZE[1]})
     try:
         audio = json.loads(os.environ.get('AMIKA_PET_AUDIO', 'null'))
     except ValueError:
@@ -630,13 +875,19 @@ def main(argv=None) -> int:
                                    zoomable=False)
     api._window = window
     saver = GeometrySaver(GEOMETRY, geo)
-    window.events.before_show += lambda window: prepare(window, api, base, (geo['width'], geo['height']))
+    if os.name == 'nt':
+        window.events.before_show += lambda window: prepare(window, api, base, (geo['width'], geo['height']))
+    else:
+        window.events.before_show += lambda window: prepare_linux(window, api, base, saved_geo, saver)
     window.events.moved += saver.moved
     window.events.resized += saver.resized
     window.events.closing += saver.flush
     close_when(window, held, args.close_with, closing)
     try:
-        webview.start(private_mode=False, storage_path=str(PROFILE), debug=args.debug)
+        start_kwargs = {'private_mode': False, 'storage_path': str(PROFILE), 'debug': args.debug}
+        if is_linux:
+            start_kwargs['gui'] = 'qt'
+        webview.start(**start_kwargs)
     except Exception as error:
         print(f'Her desktop pet window could not open: {type(error).__name__}: {error}', file=sys.stderr)
         return 1

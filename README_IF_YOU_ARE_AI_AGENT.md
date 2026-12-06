@@ -107,12 +107,13 @@ ever disagree, the code wins, and you should fix this file in the same change.
 
 ## 2. Architecture: processes, ports, environments
 
-`launch.py` (run by `Start_OpenAmika.bat` with the brain python) starts everything in one console, in this order:
+`launch.py` (run by `Start_OpenAmika.bat` on Windows or `./start_openamika.sh` on Linux with the brain python) starts everything in one console, in this order:
 the services in `settings.json` → `services` (her voice server; the smart-home ones only after the IoT statement is
 accepted) and the agents in `config/tools.json` autostart entries (when its top-level `enabled` and the entry's
 `enabled` are true), in parallel; then the core one by one, each
 waiting for its health URL: embedder → brain → vision (when enabled) → speech → messengers. The browser opens when
-speech answers (with `--pet`, her desktop pet window instead, §8.2). Ctrl+C (or `Stop_OpenAmika.bat`) stops
+speech answers (with `--pet`, her desktop pet window instead, Windows and Linux, §8.2). Ctrl+C (or `Stop_OpenAmika.bat` /
+`./stop_openamika.sh`) stops
 everything this launcher started. Every process binds 127.0.0.1.
 
 | process | script | environment (Python 3.11) | port (setting) | health | talks to |
@@ -123,7 +124,7 @@ everything this launcher started. Every process binds 127.0.0.1.
 | embedder | `brain/embed_server.py` | `envs/embed` (torch 2.10.0, sentence-transformers) | 8011 (`embedder.port`) | `GET /health` | – (BAAI/bge-m3, cut to 768 dims) |
 | vision (her eyes) | `vision/vlm_service.py` | `envs/vision` (torch 2.10.0 + torchvision 0.25.0, transformers) | 8014 (`vision.port`) | `GET /api/health` | speech (`ws://127.0.0.1:53000/ws/vlm_feed`); only when `vision.enabled` |
 | messengers | `messengers/service.py` | `envs/speech` | 5215 (`messengers_port`) | `GET /health` | the brain (Socket.IO), Discord / Telegram |
-| pet window (optional: `launch.py --pet`, or the Use page's **Desktop pet** button) | `pet.py` (pywebview, Microsoft Edge WebView2) | `envs/brain` + `brain/requirements-pet.txt` | – | its process (`logs/pet.log`) | speech (`/use?pet=1`, `WS /ws/dialog`), §8.2 |
+| pet window (optional, Windows and Linux: `launch.py --pet`, or the Use page's **Desktop pet** button) | `pet.py` (pywebview: Microsoft Edge WebView2 on Windows, Qt6 WebEngine on Linux) | `envs/brain` + `brain/requirements-pet.txt` | – | its process (`logs/pet.log`) | speech (`/use?pet=1`, `WS /ws/dialog`), §8.2 |
 | her voice server | `vendor/tts-engine/main.py` (aiohttp + Socket.IO, GPT-SoVITS v2ProPlus) | `vendor/tts-engine/.venv` (torch 2.9.1, CUDA 12.8) | 8002 (`tts_url`, `services.tts`) | `GET /ping` (`503 loading` for ~20 s, then `ok`) | – |
 | Ollama (optional) | – | – | 11434 (`local_model_url`, Setup → Brain) | – | – |
 | mosquitto / zigbee2mqtt (optional, IoT) | `IoT/` | – | 1883 / 8080 | – | the `iot` MCP server (`servers/openamika-iot`) |
@@ -153,11 +154,11 @@ and the interactive map at `/flow`. Socket protocol: [brain/PROTOCOL.md](brain/P
 | path | role |
 |---|---|
 | `launch.py` | the launcher: grace cleanup of an earlier instance of this folder, a reserved port moved (`move_reserved_ports`), pre-flight (`--check`), start order, the one-console dashboard (a core row that is not up says why: `start_failure`), Ctrl+C stops all; `--wipe-memory [--force]`, `--diagnose`; writes `logs/preflight.json`, `logs/instance.json`, `logs/launcher.log`, `logs/diagnose-*.zip` (and `settings.json` when a port moved, the old one in `settings.json.bak`) |
-| `Update_OpenAmika.bat` (`scripts/update_openamika.ps1`) | update a git clone in place: refuses while she runs, zips her memory and settings into `backups/update-<yyyyMMdd-HHmm>.zip`, `git stash` / `pull --ff-only` / `stash pop` (a conflict keeps the person's version), then the setups' checks and, when something changed, the setups (§5.7) |
-| `Start_OpenAmika.bat` / `Stop_OpenAmika.bat` (`Stop_OpenAmika.ps1`) | start (reads `brain_python` from `settings.json`; sets `OPENAMIKA_PAUSE_ON_ERROR=1`, so a launcher that fails keeps its window open and names `logs\launcher.log`) / stop exactly what this folder started (by script path, `logs/instance.json`, and a launcher that this folder's brain python runs as a relative `launch.py`). The `.bat` ends with `pause`: from a terminal without a console use `powershell -NoProfile -ExecutionPolicy Bypass -File Stop_OpenAmika.ps1` |
-| `pet.py`, `Start_OpenAmika_Pet.bat`, `brain/requirements-pet.txt`, `speech/pet_window.py` | her desktop pet window (§8.2): `launch.py --pet` (what the `.bat` runs) opens it instead of the browser; the Use page's **Desktop pet** button opens it from the page (`speech/pet_window.py` is the gateway's side of that button: standard library only); the optional pywebview it needs |
+| `Update_OpenAmika.bat` (`scripts/update_openamika.ps1`) / `update_openamika.sh` | update a git clone in place (Windows / Linux): refuses while she runs, zips her memory and settings into `backups/update-<yyyyMMdd-HHmm>.zip`, `git stash` / `pull --ff-only` / `stash pop` (a conflict keeps the person's version), then the setups' checks and, when something changed, the setups (§5.7) |
+| `Start_OpenAmika.bat` / `Stop_OpenAmika.bat` (`Stop_OpenAmika.ps1`) and `start_openamika.sh` / `stop_openamika.sh` | start (reads `brain_python` from `settings.json`, fallback `envs/brain/bin/python` on Linux; Windows `.bat` sets `OPENAMIKA_PAUSE_ON_ERROR=1`, so a launcher that fails keeps its window open and names `logs\launcher.log`; Linux `./start_openamika.sh` sets `OPENAMIKA_PAUSE_ON_ERROR=0` and forwards args to `launch.py`) / stop exactly what this folder started (Windows: by script path, `logs/instance.json`, and a launcher that this folder's brain python runs as a relative `launch.py`; `.bat` ends with `pause`, so from a terminal without a console use `powershell -NoProfile -ExecutionPolicy Bypass -File Stop_OpenAmika.ps1`; Linux: `./stop_openamika.sh` delegates to `launch.py --stop`, and `--check` delegates to `launch.py --is-running`, exiting 0 when stopped, 1 when running, or 2 on error) |
+| `pet.py`, `Start_OpenAmika_Pet.bat`, `start_openamika_pet.sh`, `brain/requirements-pet.txt`, `speech/pet_window.py` | her desktop pet window (Windows and Linux, §8.2): `launch.py --pet` (what `Start_OpenAmika_Pet.bat` and `start_openamika_pet.sh` run) opens it instead of the browser; the Use page's **Desktop pet** button opens it from the page (`speech/pet_window.py` is the gateway's side of that button: standard library only, using named Windows events on Windows and abstract Unix sockets on Linux); `brain/requirements-pet.txt` lists the optional pywebview (and Qt6 WebEngine on Linux) packages it needs |
 | `Tailscale_Serve_OpenAmika.bat` | maps `https://<machine>.<tailnet>.ts.net:8447/` to the speech port with Tailscale Serve (`off` removes it) |
-| `scripts/setup_windows.ps1` | Windows entry point: finds Python 3.11, else 3.12 (`py -3.11`, `python3.11`, `python`, then the same for 3.12), passes the caller's folder and shell on (`OPENAMIKA_CALLER_DIR`, `OPENAMIKA_CALLER_SHELL`) and runs `scripts/setup_core.py`; started from Explorer it waits for Enter |
+| `scripts/setup_windows.ps1` / `scripts/setup_linux.sh` | platform entry points: find Python 3.11, else 3.12 (`py -3.11`, `python3.11`, `python`, then 3.12 on Windows; on Linux, tries all 3.11 sources — `python3.11`, `python3`, `python`, `uv`, `pyenv`, `mise` — before falling back to 3.12, while `--check`/`--help`/`--python` work with any stdlib Python 3.9+ without needing ambient 3.11/3.12), and run `scripts/setup_core.py`; started from Windows Explorer, `setup_windows.ps1` waits for Enter |
 | `scripts/setup_core.py` | her brain, ears, memory and eyes: the optional Hugging Face token first, `envs/brain`, `envs/speech`, `envs/embed`, `envs/vision`, SenseVoiceSmall, bge-m3, Qwen3-VL-2B (or the models an existing `settings.json` names; their big weight files fetched resumably first), then `settings.json`, `brain/.env`; `--check`, `--cpu`, `--vision auto|on|off`, `--reinstall`, `--no-token-prompt` |
 | `scripts/setup_tts.py` | her voice, her Live2D model and the paper doll from Hugging Face (license prompt first) and the voice server in `vendor/tts-engine`; `--verify`, `--assets-only`, `--from-dir`, `--accept-voice-license`, `--skip-paper-doll`, `--cpu`, `--self-test` |
 | `scripts/MekaHime_Amika.manifest.json` | every file of `MekaHime/MekaHime_Amika` at the pinned revision with its size and SHA-256 (250 files, `VOICE_REV`), and in its `paper_doll` block the paper doll's 70 files (`live2d/Host/`, at `PAPER_DOLL_REV`) |
@@ -205,7 +206,7 @@ and the interactive map at `/flow`. Socket protocol: [brain/PROTOCOL.md](brain/P
 | Qwen3-VL-2B-Instruct | her eyes | Hugging Face `Qwen/Qwen3-VL-2B-Instruct` | ~4.3 GB | the Hugging Face cache | `vlm_service.py --download` loads its processor | `setup_core.py` with vision |
 | GPT-SoVITS code | voice server | `RVC-Boss/GPT-SoVITS` @ `b4570b876f5c` (git, or the zip checked by a tree SHA-256) | tens of MB | `vendor/tts-engine/GPT-SoVITS/` | commit; `TTS_infer_pack/TTS.py` SHA-256 | `setup_tts.py` |
 | HuBERT, RoBERTa, ERes2NetV2 speaker model | voice server | Hugging Face `lj1995/GPT-SoVITS` @ `8f88575` | 948 MB | `GPT-SoVITS/GPT_SoVITS/pretrained_models/` | size + SHA-256 | `setup_tts.py` |
-| fastText `lid.176.bin`, G2PW (Chinese polyphones), nltk data, ffmpeg (Opus only) | voice server | dl.fbaipublicfiles.com; `XXXXRT/GPT-SoVITS-Pretrained` @ `0c47645`; nltk_data @ `550b662`; gyan.dev 8.0.1 | 131 MB; 589 MB zip; 5 MB; 106 MB | `vendor/tts-engine/...` | size + SHA-256 | `setup_tts.py` |
+| fastText `lid.176.bin`, G2PW (Chinese polyphones), nltk data, ffmpeg (Opus only) | voice server | dl.fbaipublicfiles.com; `XXXXRT/GPT-SoVITS-Pretrained` @ `0c47645`; nltk_data @ `550b662`; gyan.dev 8.0.1 (Windows) / system `ffmpeg` on `PATH` when `libopus`-capable, else BtbN's rolling `linux64` build (Linux) | 131 MB; 589 MB zip; 5 MB; 106 MB | `vendor/tts-engine/...` | size + SHA-256 (Linux fallback verified by size + SHA-256 from GitHub's release API) | `setup_tts.py` |
 | LLMs (default preset) | the four roles | OpenRouter (Semi-Local, recommended): `deep` = `z-ai/glm-5` (no reasoning), `surface` and `reflection` = `deepseek/deepseek-v4.1-flash`, `memory_write` = `z-ai/glm-5.3`; or, Fully Local, an Ollama model of 27B or more (§5.4) | – (Ollama: 17 GB for a 27B model, 43–47 GB for a 70B one) | the cloud / Ollama | – | the person (key or `ollama pull`) |
 
 `HF_ENDPOINT` (a Hugging Face mirror) is honored by `setup_tts.py`, as by huggingface_hub; every file is still checked
@@ -224,7 +225,7 @@ Qwen3-VL-2B 4.27 GB, her voice, model and paper doll 0.48 GB) and pip's download
 with any of the environments' pythons, gives that back once the setup is done). Without her eyes: about 28 GB. One
 earlier install measured 43 GB: transformers then also fetched bge-m3's safetensors (2.3 GB) from the converter
 bot's pull request, which `setup_core.py` now stops (`DISABLE_SAFETENSORS_CONVERSION`). Downloads: ~11 GB for
-`setup_windows.ps1`, ~5.5 GB for `setup_tts.py`. Two CUDA torch builds are downloaded: 2.10.0 for the core
+`setup_windows.ps1` / `setup_linux.sh`, ~5.5 GB for `setup_tts.py`. Two CUDA torch builds are downloaded: 2.10.0 for the core
 environments, 2.9.1 for the voice server.
 
 Python: 3.11 is the tested one; 3.12 is allowed, since every pinned package of the five environments has a cp312
@@ -234,10 +235,10 @@ the four core environments alone would resolve on 3.13.
 
 ## 5. Setup, step by step
 
-Prerequisites: Windows 10/11; an NVIDIA GPU (RTX 20-series or newer; 8 GB VRAM for her ears, memory and voice,
-16 GB with her eyes) with a recent driver; for her LLM an OpenRouter key (recommended) or, Fully Local, Ollama with a
-model of 27B or more and the GPU memory for it (§5.4); Python 3.11 64-bit (python.org, "Add python.exe to PATH", or
-`winget install -e --id Python.Python.3.11`; 3.12 works, 3.13 does not, §4); Git; ~40 GB free disk; ~16 GB of
+Prerequisites: Windows 10/11 or Linux (Ubuntu / Arch, x86_64, glibc ≥ 2.28); an NVIDIA GPU (RTX 20-series or newer; 8 GB VRAM for her ears, memory and voice,
+16 GB with her eyes) with a recent driver (CUDA 12.8); for her LLM an OpenRouter key (recommended) or, Fully Local, Ollama with a
+model of 27B or more and the GPU memory for it (§5.4); Python 3.11 64-bit (Windows: python.org with "Add python.exe to PATH" or
+`winget install -e --id Python.Python.3.11`; Ubuntu 24.04: `sudo apt install git python3.12 python3.12-venv`; Ubuntu/Debian with 3.11: `sudo apt install git python3.11 python3.11-venv`; Arch or any distro with `uv`: `uv python install 3.11`, since Arch's system `python` is 3.13+; 3.12 works, 3.13 does not, §4); Git; ~40 GB free disk; ~16 GB of
 downloads; 30–60 minutes. The human README's STEP 1–7 is this same sequence: STEP 1 Python and Git, STEP 2 PowerShell
 in the folder she will live in, STEP 3 the clone (§5.1), STEP 4 `setup_windows.ps1` (§5.2), STEP 5 `setup_tts.py`
 (§5.3), STEP 6 `Start_OpenAmika.bat` (§5.5), STEP 7 the OpenRouter key pasted in her first-run window (§5.4). Clone
@@ -267,8 +268,15 @@ setup recognises it (`setup_core.zip_outer`) and, whenever the window that ran i
 ### 5.2 Her brain, ears, memory and eyes
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1        # add --cpu without an NVIDIA GPU
+powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1        # Windows; add --cpu without an NVIDIA GPU
 ```
+
+```bash
+./scripts/setup_linux.sh                                                  # Linux (Ubuntu / Arch); add --cpu without an NVIDIA GPU
+```
+
+On Linux, every environment interpreter lives at `envs/<name>/bin/python` (and `vendor/tts-engine/.venv/bin/python`)
+instead of `envs\<name>\Scripts\python.exe`; `setup_core.py` writes the platform's own paths into `settings.json`.
 
 It prints `[setup] using py -3.11`, then asks once for an optional Hugging Face token (only on a real console, never
 on a pipe or the NUL device an agent's terminal has; hidden while pasted; Enter skips; one already in `HF_TOKEN` or a
@@ -337,12 +345,16 @@ in place takes about a minute.
 - `--check` also reports a requirements file that changed since it was installed (`… changed since it was installed
   into envs\brain: run this script without --check`), the case after a `git pull`.
 - Verify without installing anything: `powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1 --check`
-  (ends with `Her brain, ears, memory and eyes are installed.` or `Not ready: …`).
+  (Linux: `./scripts/setup_linux.sh --check`; ends with `Her brain, ears, memory and eyes are installed.` or `Not ready: …`).
 
 ### 5.3 Her voice, her Live2D model and the paper doll
 
 ```powershell
-envs\brain\Scripts\python.exe scripts\setup_tts.py
+envs\brain\Scripts\python.exe scripts\setup_tts.py                        # Windows
+```
+
+```bash
+envs/brain/bin/python scripts/setup_tts.py                                # Linux
 ```
 
 First it prints the license summary and asks (only on an interactive console):
@@ -663,8 +675,14 @@ its entries fail: pre-flight and the Use page check each server the roles use.
 ### 5.5 Check, then start
 
 ```powershell
-envs\brain\Scripts\python.exe launch.py --check     # starts nothing; one OK / -- / !! line per check
-.\Start_OpenAmika.bat                               # opens her console; the browser opens http://localhost:53000
+envs\brain\Scripts\python.exe launch.py --check     # Windows: starts nothing; one OK / -- / !! line per check
+.\Start_OpenAmika.bat                               # Windows: opens her console; the browser opens http://localhost:53000
+```
+
+```bash
+envs/brain/bin/python launch.py --check             # Linux: starts nothing; one OK / -- / !! line per check
+./start_openamika.sh                                # Linux: opens her console; the browser opens http://localhost:53000
+./stop_openamika.sh                                 # Linux: stops this folder's running instance cleanly
 ```
 
 `--check` prints `OpenAmika pre-flight  <folder>`, rows such as `OK brain python`, `OK required files  all present`,
@@ -730,7 +748,8 @@ ledger's open rows retired); a port held by something that does not answer like 
 ### 5.6 Other setups
 
 - **CPU only**: `powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1 --cpu` and
-  `envs\brain\Scripts\python.exe scripts\setup_tts.py --cpu`; `settings.json` then has `speech_device: "cpu"`, the
+  `envs\brain\Scripts\python.exe scripts\setup_tts.py --cpu` (Linux: `./scripts/setup_linux.sh --cpu` and
+  `envs/brain/bin/python scripts/setup_tts.py --cpu`); `settings.json` then has `speech_device: "cpu"`, the
   embedder on `cpu` / `fp32`, vision off. Slow, but complete.
 - **Your own environments** (conda or other): create them yourself (Python 3.11; the speech, embed and vision ones
   need a CUDA torch first: `pip install torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cu128`
@@ -738,22 +757,30 @@ ledger's open rows retired); a port held by something that does not answer like 
   requirements file). Make the two files the setup would make, `Copy-Item settings.example.json settings.json` and
   `Copy-Item .env.example brain\.env`, point `brain_python`, `speech_python`, `embedder.python` and `vision.python` in
   `settings.json` at your environments, run `python scripts\download_sensevoice.py`, then `setup_tts.py` as above.
-- **Linux / macOS**: untested. The scripts have Linux paths (`envs/<name>/bin/python`, CUDA or CPU torch); the
-  launcher's process handling and the `.bat` files are Windows-first.
+- **Linux (Ubuntu / Arch)**: follows the same steps in §5.2–§5.7 (`./scripts/setup_linux.sh`, `envs/<name>/bin/python`,
+  `./start_openamika.sh`, `./start_openamika_pet.sh`, `./stop_openamika.sh`, `./update_openamika.sh`). Desktop pet mode
+  (`pet.py`, §8.2) uses Qt6 WebEngine (`brain/requirements-pet.txt`) in a graphical X11 or Wayland session.
+- **macOS**: untested. `setup_core.py` and `setup_tts.py` have Apple Silicon / non-CUDA paths, but there is no tested
+  macOS wrapper or CI coverage.
 
 ### 5.7 Updating
 
-The person's way: stop her, double-click `Update_OpenAmika.bat` (README "Updating her"). `scripts/update_openamika.ps1`
-refuses while any of this folder's processes runs (`She is running. Stop her first …`, exit 1), zips `memory_f/`,
-`brain/memories/`, `settings.json`, `brain/.env`, `config/seed.json`, `ollama.json`, `voice_map.json`, `tools.json`,
-`messengers.json`, `build_f.json`, `word_replace.json`, `llm_roles.json`, `brain/*.txt` and `scenes.json` into
-`backups/update-<yyyyMMdd-HHmm>.zip` (git-ignored), runs `git stash`, `git pull --ff-only`, `git stash pop` (a file
-both sides changed keeps the person's version, `git checkout --theirs`, and the stash entry stays; the update's
-persona text is in `brain/defaults/`), then `setup_windows.ps1 --check` and `setup_tts.py --verify`, and the setups
-for real when either finds something new; the window waits for a key. A folder that is not a git clone (the ZIP) gets
-the ZIP steps (exit 2): unzip the new ZIP next to the old folder, copy `memory_f`, `brain\memories`, `settings.json`,
-`brain\.env` and the five git-ignored `config` files into it, run both setups there, start her. Nothing in the setups
-writes into `memory_f/` or `brain/memories/` (a test keeps it so). By hand, the same:
+The person's way: stop her, double-click `Update_OpenAmika.bat` on Windows (or run `./stop_openamika.sh` then
+`./update_openamika.sh` on Linux; README "Updating her"). `scripts/update_openamika.ps1` (and `update_openamika.sh` on
+Linux) refuses while any of this folder's processes runs (`She is running. Stop her first …` on Windows; `OpenAmika is
+running from this folder …` on Linux; exit 1), zips `memory_f/`, `brain/memories/`, `settings.json`, `brain/.env`,
+`config/seed.json`, `ollama.json`, `openai_compat.json` (Linux), `voice_map.json`, `tools.json`, `messengers.json`,
+`build_f.json`, `word_replace.json`, `llm_roles.json`, `brain/*.txt` and `scenes.json` into
+`backups/update-<yyyyMMdd-HHmm>.zip` (git-ignored; `update_openamika.sh` appends `-2`/`-3` collision suffixes if a
+backup already exists in the same minute), runs `git stash`, `git pull --ff-only`, `git stash pop` (a file both sides
+changed keeps the person's version — `git checkout --theirs` on Windows, `git restore --source="$stash"` + `git rm -f`
+on Linux — and the stash entry stays; the update's persona text is in `brain/defaults/`), then
+`setup_windows.ps1 --check` (`./scripts/setup_linux.sh --check` on Linux) and `setup_tts.py --verify`, and the setups
+for real when either finds something new; the window waits for a key on Windows. A folder that is not a git clone (the
+ZIP) exits 2: Windows prints the ZIP steps (unzip the new ZIP next to the old folder, copy `memory_f`,
+`brain\memories`, `settings.json`, `brain\.env` and the five git-ignored `config` files into it, run both setups there,
+start her), while `update_openamika.sh` points to "Updating her" in `README.md`. Nothing in the setups writes into
+`memory_f/` or `brain/memories/` (a test keeps it so). By hand, the same:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File Stop_OpenAmika.ps1   # stop her first (or Ctrl+C in her console)
@@ -788,15 +815,15 @@ adds), the file is left with conflict markers and is not JSON any more.
 
 | key | default | meaning |
 |---|---|---|
-| `brain_python`, `speech_python` | `envs\brain\Scripts\python.exe`, `envs\speech\Scripts\python.exe` | interpreters (relative to the folder, or absolute) |
+| `brain_python`, `speech_python` | `envs\brain\Scripts\python.exe`, `envs\speech\Scripts\python.exe` (Linux: `envs/brain/bin/python`, `envs/speech/bin/python`) | interpreters (relative to the folder, or absolute) |
 | `brain_port`, `chat_port` | 5202, 53000 | the brain; the web pages + speech gateway (the URL she opens) |
 | `messengers_port` | 5215 | the Discord / Telegram service (`messengers/service.py`); give a second checkout another one |
 | `local_model_url` | `http://127.0.0.1:11434/v1/chat/completions` | Ollama's OpenAI-compatible endpoint |
 | `speech_device` | `cuda:0` | STT device (`cpu` works, slower) |
 | `tts_url`, `tts_character` | `http://127.0.0.1:8002`, `MekaHime_Amika` | her voice server and the voice id (used when the voice adapter is off) |
-| `embedder` | python `envs\embed\Scripts\python.exe`, port 8011, model `BAAI/bge-m3`, tag `bge-m3-d768`, dims 768, dtype fp16, device cuda, load_timeout_s 600 | her memory's embedder |
-| `vision` | enabled (per the setup), python `envs\vision\Scripts\python.exe`, port 8014, model `qwen3-vl-2b` (also `qwen3-vl-4b`, `qwen2.5-vl-3b`, `smolvlm2-2.2b`, `smolvlm2-500m`), max_tokens 60, max_dps 1.0, device cuda, load_timeout_s 900 | her eyes |
-| `services.tts` | enabled; `vendor\tts-engine\.venv\Scripts\python.exe main.py --port 8002 --host 127.0.0.1 --character MekaHime_Amika` in `vendor\tts-engine`; health `http://127.0.0.1:8002/ping`; timeout 240 s | started by the launcher; keep `--character` equal to `tts_character` |
+| `embedder` | python `envs\embed\Scripts\python.exe` (Linux: `envs/embed/bin/python`), port 8011, model `BAAI/bge-m3`, tag `bge-m3-d768`, dims 768, dtype fp16, device cuda, load_timeout_s 600 | her memory's embedder |
+| `vision` | enabled (per the setup), python `envs\vision\Scripts\python.exe` (Linux: `envs/vision/bin/python`), port 8014, model `qwen3-vl-2b` (also `qwen3-vl-4b`, `qwen2.5-vl-3b`, `smolvlm2-2.2b`, `smolvlm2-500m`), max_tokens 60, max_dps 1.0, device cuda, load_timeout_s 900 | her eyes |
+| `services.tts` | enabled; `vendor\tts-engine\.venv\Scripts\python.exe` (Linux: `vendor/tts-engine/.venv/bin/python`) `main.py --port 8002 --host 127.0.0.1 --character MekaHime_Amika` in `vendor\tts-engine`; health `http://127.0.0.1:8002/ping`; timeout 240 s | started by the launcher; keep `--character` equal to `tts_character` |
 | `services.mqtt`, `services.zigbee2mqtt` | disabled | the smart home (§8; the person enables them) |
 
 **`brain/.env`** (from `.env.example`; secrets only): `OPENROUTER_API_KEY` (the default provider of all four roles;
@@ -997,57 +1024,68 @@ dialogue** card still show everything.
 
 ### 8.2 Her desktop pet window (`pet.py`)
 
-Optional and Windows only (tested on Windows 11 build 26200, WebView2 157, pywebview 6.2.1): her Live2D stage alone in
-a frameless, see-through, always-on-top window (the "desktop pet" of AIRI and similar companions). Nothing else
-depends on it, and it adds no feature of its own: same page, same dialog socket, same voice, lip-sync and expressions.
+Optional, on Windows and Linux (tested on Windows 11 build 26200 with WebView2 157 and pywebview 6.2.1, and on Arch
+Linux / Hyprland native Wayland with pywebview 6.2.1, PyQt6 6.12.1, PyQt6-WebEngine 6.140.1 and qtpy 2.4.3): her Live2D
+stage alone in a frameless, see-through, always-on-top window (the "desktop pet" of AIRI and similar companions).
+Nothing else depends on it, and it adds no feature of its own: same page, same dialog socket, same voice, lip-sync and
+expressions.
 
-- **Install**: `envs\brain\Scripts\python.exe -m pip install -r brain\requirements-pet.txt` (pywebview with pythonnet;
-  it uses the Microsoft Edge WebView2 Runtime that Windows 11 ships). `setup_core.py` does not install it.
-- **Start**: `Start_OpenAmika_Pet.bat` runs `Start_OpenAmika.bat --pet`, i.e. `launch.py --pet`. The pre-flight gets a
-  `pet window` line (`OK pet window  pywebview found: …`, or `!! pet window  pywebview is not installed: <python> -m
-  pip install -r brain\requirements-pet.txt (the page opens in your browser until then)`; `--check --pet` prints it
-  too). When speech answers, the launcher starts `pet.py --url http://localhost:<chat_port>` instead of opening the
-  browser: row `pet window` under Core, output in `logs/pet.log`. Closing the window is no failure: the row turns grey,
-  `closed; she keeps running. Open it again: <python> pet.py`. It is stopped with everything else (recorded in
-  `logs/instance.json`; `pet.py` is in the launcher's `CORE_SCRIPTS` for the grace cleanup and in
-  `Stop_OpenAmika.ps1`'s script paths). `pet.py` alone opens it for an OpenAmika that already runs (`--url` for
-  another address, `--debug` for WebView2's developer tools); exit 1 when `<url>/health` does not answer, 2 without
-  pywebview, WebView2 or Windows.
+- **Install**: `envs\brain\Scripts\python.exe -m pip install -r brain\requirements-pet.txt` on Windows (pywebview with
+  pythonnet; it uses the Microsoft Edge WebView2 Runtime that Windows 11 ships), or
+  `envs/brain/bin/python -m pip install -r brain/requirements-pet.txt` on Linux (pywebview, PyQt6, PyQt6-WebEngine and
+  qtpy; `PySide6` with `PySide6-WebEngine` also satisfies the Linux import check). `setup_core.py` does not install it.
+- **Start**: `Start_OpenAmika_Pet.bat` (Windows) and `./start_openamika_pet.sh` (Linux) run `launch.py --pet`. The
+  pre-flight gets a `pet window` line (`OK pet window  pywebview found: …` on Windows, `OK pet window  pywebview + Qt6
+  WebEngine found: …` on Linux; or `!! pet window  pywebview is not installed: …` / `!! pet window  pywebview / Qt6
+  WebEngine not installed: …` / `!! pet window  no graphical session (DISPLAY or WAYLAND_DISPLAY); …`; `--check --pet`
+  prints it too). When speech answers, the launcher starts `pet.py --url http://localhost:<chat_port>` instead of
+  opening the browser: row `pet window` under Core, output in `logs/pet.log`. Closing the window is no failure: the row
+  turns grey, `closed; she keeps running. Open it again: <python> pet.py`. It is stopped with everything else (recorded
+  in `logs/instance.json`; `pet.py` is in the launcher's `CORE_SCRIPTS` for the grace cleanup, in
+  `Stop_OpenAmika.ps1`'s script paths on Windows, and torn down with its process group on Linux). `pet.py` alone opens
+  it for an OpenAmika that already runs (`--url` for another address, `--debug` for developer tools); exit 1 when
+  `<url>/health` does not answer or the window fails, 2 without pywebview, WebView2 or Qt6 WebEngine, a supported OS,
+  or a Linux graphical session (`DISPLAY` / `WAYLAND_DISPLAY`).
 - **From the Use page** (**Desktop pet** in the stage's top-right expand menu; `speech/pet_window.py`, loaded by
   `speech/api.py`): her window opens on the desktop of the PC she runs on, so the button shows only when `GET
-  /api/pet` answers `supported` (Windows) and `local`: a loopback client, no forwarding header (`X-Forwarded-For`,
-  `Forwarded`, `X-Real-IP`, `Tailscale-User-Login`, …) and a `Host` of `localhost`, `127.0.0.1` or `::1`. The answer
-  also has `running`, `installed` (pywebview in the window's Python: `AMIKA_PET_PYTHON`, which the launcher sets to
-  its own Python, else `brain_python`, else `envs\brain\Scripts\python.exe`) and `session` (`"pet"`, `"page"` or
-  null: who holds the dialog session). `POST /api/pet/open` (`X-Build-F-Action: open-pet`, body `{"power": bool,
-  "mic": bool, "voice_output": bool, "audio": {"mic": "device label or empty for default", "speaker": "device label or empty for default"}}`),
-  `/api/pet/close` (`close-pet`) and `/api/pet/install` (`install-pet`: pip installs
-  `brain\requirements-pet.txt` into that Python, output in `logs/pet-install.log`) have the same origin and action
-  guards as the other controls plus the local rule (403 `Her desktop window can only be opened from this PC
-  itself.`). A failure that the page shows is a 200 with `{"ok": false, "code", "reason"}`: `busy`, `unsupported`,
-  `no_python`, `not_installed` (the page then offers **Install and open**), `closed`, `failed`, `install_failed`.
+  /api/pet` answers `supported` (Windows, or Linux with `DISPLAY` or `WAYLAND_DISPLAY`) and `local`: a loopback client,
+  no forwarding header (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `Tailscale-User-Login`, …) and a `Host` of
+  `localhost`, `127.0.0.1` or `::1`. The answer also has `running`, `installed` (pywebview on Windows, or pywebview +
+  qtpy + PyQt6/PySide6 QtWebEngineWidgets on Linux, in the window's Python: `AMIKA_PET_PYTHON`, which the launcher sets
+  to its own Python, else `brain_python`, else `envs\brain\Scripts\python.exe` on Windows or `envs/brain/bin/python` on
+  Linux) and `session` (`"pet"`, `"page"` or null: who holds the dialog session). `POST /api/pet/open`
+  (`X-Build-F-Action: open-pet`, body `{"power": bool, "mic": bool, "voice_output": bool, "audio": {"mic": "device label
+  or empty for default", "speaker": "device label or empty for default"}}`), `/api/pet/close` (`close-pet`) and
+  `/api/pet/install` (`install-pet`: pip installs `brain/requirements-pet.txt` into that Python, output in
+  `logs/pet-install.log`) have the same origin and action guards as the other controls plus the local rule (403 `Her
+  desktop window can only be opened from this PC itself.`). A failure that the page shows is a 200 with `{"ok": false,
+  "code", "reason"}`: `busy`, `unsupported`, `no_python`, `not_installed` (the page then offers **Install and open**),
+  `closed`, `failed`, `install_failed`.
   - *The move*: the tab closes its own dialog socket first (one session at a time), then posts `open`. The gateway
     waits until that session has ended and starts `pet.py --url <chat url> --close-with <gateway pid>`, with
-    `--power` / `--mic` for what was on in the tab (never in the page address). `pet.py` holds a named Windows
-    event while its window lives (`Local\OpenAmika-pet-<16 hex digits of the SHA-1 of the install folder>`): the
-    event exists = her window is open; setting it closes the window (that is `close`, the tab's **Bring her back
-    here**). A second event, `<name>-ready`, appears when her page in the window has called
-    `window.pywebview.api.handover()`, which answers `{power, mic, voice_output?, audio?}`. Power, microphone and
-    audio selection transfer once; the voice-output choice also survives a native page reload. A muted web page
-    first asks to enable spoken replies. Cancel keeps its media and draft untouched; acceptance passes
-    `voice_output: true` through `--voice-output` before the pet connects. Only a successful move updates the web
+    `--power` / `--mic` for what was on in the tab (never in the page address). While its window lives, `pet.py` holds
+    an OS-scoped IPC handle made from 16 hex digits of the install folder's SHA-1: a named Windows event
+    (`Local\OpenAmika-pet-<hash>`) on Windows, or a Linux abstract Unix domain socket (`\0openamika-pet-<hash>`). The
+    handle existing means her window is open; setting the event (Windows) or connecting and sending `b"close"` (Linux)
+    triggers `window.destroy()` (that is `close`, the tab's **Bring her back here**). The OS drops the handle when the
+    process exits, so crashes leave no stale file or port behind. A second handle, `<name>-ready`, appears when her
+    page in the window has called `window.pywebview.api.handover()`, which answers `{power, mic, voice_output?,
+    audio?}`. Power, microphone and audio selection transfer once; the voice-output choice also survives a native page
+    reload. A muted web page first asks to enable spoken replies. Cancel keeps its media and draft untouched; acceptance
+    passes `voice_output: true` through `--voice-output` before the pet connects. Only a successful move updates the web
     toggle, so a failure restores the muted session and a successful return retains the accepted choice.
     Audio labels travel through the child's `AMIKA_PET_AUDIO` environment variable; IDs are profile-specific. A
     selection that the tab cannot name (its ID is not in `enumerateDevices()`, or its label is hidden until a media
     permission is given) travels as an empty label, which is System default: the tab says so after the move and
-    keeps its saved selection. WebView2 grants host microphone permission without capture so device enumeration
-    works even with the mic off. Her page in the window requires a unique label match, applies its own input/output
-    IDs, and calls `handover_done()` after routing succeeds. Missing or ambiguous devices, failed output routing, or
-    failed mic capture close the window and restore the browser session; a named mic never silently falls back
-    during the move. `open` waits up to 25 s for this acknowledgement. Without an audio transfer, a window that at
-    least exists still counts as open after 25 s. Otherwise the process is stopped and the answer names
-    `logs/pet.log`. `--close-with` closes the window when the gateway's process ends, so a stopped OpenAmika leaves
-    no window behind.
+    keeps its saved selection. WebView2 (and on Linux Qt 6.8+, `QWebEngineProfile.queryPermission(...).grant()`) grants
+    host microphone permission without capture so device enumeration works even with the mic off. Her page in the window
+    requires a unique label match, applies its own input/output IDs, and calls `handover_done()` after routing succeeds.
+    Missing or ambiguous devices, failed output routing, or failed mic capture close the window and restore the browser
+    session; a named mic never silently falls back during the move. `open` waits up to 25 s for this acknowledgement.
+    Without an audio transfer, a window that at least exists still counts as open after 25 s. Otherwise the process is
+    stopped and the answer names `logs/pet.log`. `--close-with` closes the window when the gateway's process ends
+    (waiting on the process handle on Windows, or checking `/proc/<pid>/stat` start jiffies on Linux), so a stopped
+    OpenAmika leaves no window behind.
   - *While she is out*: the tab shows "Amika is on your desktop" (`.stage-area.pet-away`: its render loop is paused
     with `avatar.setPaused`, the camera is stopped, the top bar is hidden; keyboard focus rests on that title, one
     Tab before **Bring her back here**, so a stray Space or Enter does not call her back) and asks `GET /api/pet`
@@ -1058,19 +1096,28 @@ depends on it, and it adds no feature of its own: same page, same dialog socket,
     microphone is not carried back (a browser tab needs a click for it). A window that an elevated process started
     cannot be closed by a gateway that runs as the normal user: the answer says so (`Her window was started as
     administrator …`), and its own ✕ closes it.
-- **The window**: pywebview loads `/use?pet=1` in WebView2 (`frameless`, `transparent`, `on_top`,
-  `easy_drag=False`). On Windows pywebview's `transparent` alone leaves the WinForms window opaque grey behind the
-  page; `see_through()` (pywebview's `before_show`, on the window's thread) paints the form black and extends DWM's
-  frame over the whole client area (`DwmExtendFrameIntoClientArea` with -1 margins, and `DWMWA_SYSTEMBACKDROP_TYPE`
-  = none so Windows 11 draws no backdrop material there). DWM then composes it with per-pixel alpha: the desktop
-  shows wherever the page is transparent and her soft edges blend. A colour key (`TransparencyKey`) does not work
-  (WebView2's own surface stays dark grey there), and an Edge `--app` window has no transparent mode at all.
-  `PetTransparency` keeps that setup for the form's lifetime: it removes this form's pywebview preference handler
-  (6.2.1 otherwise re-enables Mica in dark mode), queues UI-thread repairs after preference/display changes,
-  resume, unlock/reconnect and handle creation, and detaches its events on disposal. This does not rely on
-  `WM_DWMCOMPOSITIONCHANGED`, which is insufficient for modern Windows resume. Offline lifecycle tests are in
-  `tests/test_pet_transparency.py`; the opt-in hidden Windows probe and physical acceptance steps are described
-  in [docs/PET_TRANSPARENCY_TESTING.md](docs/PET_TRANSPARENCY_TESTING.md).
+- **The window**: pywebview loads `/use?pet=1` (`frameless`, `transparent`, `on_top`, `easy_drag=False`) in WebView2 on
+  Windows or Qt6 WebEngine (`gui='qt'`) on Linux.
+  - *Windows*: pywebview's `transparent` alone leaves the WinForms window opaque grey behind the page; `see_through()`
+    (pywebview's `before_show`, on the window's thread) paints the form black and extends DWM's frame over the whole
+    client area (`DwmExtendFrameIntoClientArea` with -1 margins, and `DWMWA_SYSTEMBACKDROP_TYPE` = none so Windows 11
+    draws no backdrop material there). DWM then composes it with per-pixel alpha: the desktop shows wherever the page
+    is transparent and her soft edges blend. A colour key (`TransparencyKey`) does not work (WebView2's own surface
+    stays dark grey there), and an Edge `--app` window has no transparent mode at all. `PetTransparency` keeps that
+    setup for the form's lifetime: it removes this form's pywebview preference handler (6.2.1 otherwise re-enables Mica
+    in dark mode), queues UI-thread repairs after preference/display changes, resume, unlock/reconnect and handle
+    creation, and detaches its events on disposal. This does not rely on `WM_DWMCOMPOSITIONCHANGED`, which is
+    insufficient for modern Windows resume. Offline lifecycle tests are in `tests/test_pet_transparency.py`; the opt-in
+    hidden Windows probe and physical acceptance steps are described in
+    [docs/PET_TRANSPARENCY_TESTING.md](docs/PET_TRANSPARENCY_TESTING.md).
+  - *Linux*: runs natively on Wayland or X11 without forcing `xcb`. `prepare_linux()` runs in `before_show` on the Qt
+    main thread (avoiding early imports of `webview.platforms.qt`, so `storage_path` stays `logs/pet-window/webview`),
+    sets `FramelessWindowHint | WindowStaysOnTopHint`, enables `WA_TranslucentBackground` on both `BrowserView` and
+    `BrowserView.webview`, sets a transparent `QColor(0, 0, 0, 0)` page background, and places the window from
+    `QApplication.primaryScreen().availableGeometry()`. `PetApi.zoom(factor)` dispatches onto the Qt main thread via a
+    `QueuedConnection` `QtCore.Signal(float)` and looks up the screen with `QWidget.screen(form)` (pywebview's
+    `BrowserView.screen` attribute shadows `QWidget.screen()`). On Wayland compositors such as Hyprland or Sway, the
+    compositor governs floating and pinning across workspaces (for example, a window rule matching title `OpenAmika`).
 - **The page** (`<html class="pet">` from an inline script in `use.html`'s head, before the first paint; `use.js`
   "desktop pet"; `openamika.css` `html.pet`): the stage leaves the hidden page layout before her model loads; no nav,
   footer, stage top bar, subtitles, background photo, camera preview, speech bubbles or paper doll, and no first-run
@@ -1083,21 +1130,24 @@ depends on it, and it adds no feature of its own: same page, same dialog socket,
   tab`).
 - **State**: `logs/pet-window/window.json` (x, y, width, height in pywebview's logical pixels, written 0.6 s after
   the window stops moving and on close; when its centre is off every screen, 320×560 at the bottom right of the
-  primary screen's work area) and `logs/pet-window/webview/` (its WebView2 profile: localStorage and a cache that
-  holds her model, about 150 MB).
-- **Microphone and sound**: the window grants WebView2's `Microphone` permission to its own origin only
+  primary screen's work area) and `logs/pet-window/webview/` (its WebView2 or Qt6 WebEngine profile: localStorage and a
+  cache that holds her model, about 150 MB).
+- **Microphone and sound**: on Windows, the window grants WebView2's `Microphone` permission to its own origin only
   (`PermissionRequested`), when the page asks for it (the person clicked the mic, or the page that sent her to the
-  desktop had it on); every other permission keeps
-  WebView2's prompt. WebView2 lets audio start without a click (a new `AudioContext` runs at once), so her voice
-  needs no click on the window. pywebview passes WebView2 its own browser arguments, so
-  `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` has no effect on this window (checked on the browser process).
-- **Limits**: the see-through part of the window still takes clicks (no click-through yet); Windows only; Windows 10
-  and Windows 11 before 22H2 are untested. To check the page without opening a window on someone's screen, load
-  `/use?pet=1` in headless Microsoft Edge (the same engine) with `--mute-audio`.
+  desktop had it on); every other permission keeps WebView2's prompt. On Linux, `prepare_linux()` disconnects
+  pywebview's permissive `BrowserView.WebPage.onFeaturePermissionRequested` (which otherwise grants mic and camera to
+  all origins) and grants `QWebEnginePage.Feature.MediaAudioCapture` to the same origin only, denying all other
+  requests. WebView2 lets audio start without a click (a new `AudioContext` runs at once), so her voice needs no click
+  on the window. pywebview passes WebView2 its own browser arguments, so `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` has no
+  effect on the Windows window (checked on the browser process).
+- **Limits**: the see-through part of the window still takes clicks (no click-through yet); Windows and Linux only
+  (macOS is not supported); Windows 10 and Windows 11 before 22H2 are untested; on Linux, X11 transparency needs a
+  compositor and Wayland compositors govern floating/pinning. To check the page without opening a window on someone's
+  screen, load `/use?pet=1` in headless Chromium / Microsoft Edge with `--mute-audio`.
 
 ## 9. Troubleshooting
 
-Start with `envs\brain\Scripts\python.exe launch.py --check`, then `logs\<name>.log` of the red row.
+Start with `envs\brain\Scripts\python.exe launch.py --check` (Linux: `envs/brain/bin/python launch.py --check`), then `logs\<name>.log` of the red row.
 
 **Seen most often in the first days** (the MekaHime Discord's #openamika channel and help desk, 2026-11-05 onward;
 each entry below was checked against the code):
@@ -1154,9 +1204,10 @@ each entry below was checked against the code):
 - **No NVIDIA card** (AMD, Intel, Apple) → her ears, memory and voice need CUDA for speed, not for correctness:
   `--cpu` for both setups (§5.6), eyes off. Whether Ollama uses an AMD card is Ollama's own business (its ROCm
   builds), separate from her parts. Otherwise the hosted version at mekahime.com/amika.
-- **Linux** → unsupported (§5.6), but one person ran her there (on a PS5 running Linux): `python scripts/setup_core.py`
-  directly (no `.ps1`, no `.bat`), `HF_TOKEN` exported, the interpreters in `settings.json` pointed at
-  `envs/<name>/bin/python`, then `python launch.py`. Expect to fix paths yourself.
+- **Linux: `cannot create a venv with pip` (`ensurepip` missing) or Python 3.11/3.12 not found** → Ubuntu 24.04:
+  `sudo apt install git python3.12 python3.12-venv`; Ubuntu/Debian with 3.11:
+  `sudo apt install git python3.11 python3.11-venv`; Arch (system `python` is 3.13+) or any distro with `uv`:
+  `uv python install 3.11` (§5).
 - **The console closes before the error can be read** (`Start_OpenAmika.bat` double-clicked) → since 2026-11-09 the
   launcher's window stays open after a failure and names `logs\launcher.log` (§5.5). Otherwise run it from a
   PowerShell window in the folder (`.\Start_OpenAmika.bat`) after stopping any earlier instance: the dashboard names
@@ -1331,16 +1382,18 @@ each entry below was checked against the code):
   `tts` row and `logs/tts.log`.
 - Health light `OpenRouter key  no key saved` → §5.4. `Ollama (local brain)  not answering …` → start Ollama.
 - Text but no sound → click the page once (autoplay); TTS must be green.
-- `!! pet window  pywebview is not installed` → `envs\brain\Scripts\python.exe -m pip install -r
-  brain\requirements-pet.txt`, or the Use page's **Desktop pet** button (it offers the same install); the page
-  opened in the browser meanwhile. No **Desktop pet** button on the Use page → it shows only on Windows and only in
-  a browser on the PC she runs on, at `http://localhost:<chat_port>` or `http://127.0.0.1:<chat_port>` (not over
-  Tailscale, a tunnel or a LAN address: her window opens on that PC's desktop, §8.2). The button answers `Her desktop
-  window did not open in time` or `stopped with code N` → `logs\pet.log`; `The full output is in
-  logs/pet-install.log` → that file (pip's own words). `Her window was started as administrator, so this page may
-  not close it` → close it with its own ✕ (hover her). Her window opens and closes at once →
-  `logs\pet.log` (`OpenAmika is not answering at …`: speech is not up, or pass `--url`). Her window is a grey or dark
-  box instead of see-through → Windows 10 or an early Windows 11, untested (§8.2): use the browser page.
+- `!! pet window  pywebview is not installed` (Linux: `pywebview / Qt6 WebEngine not installed`) →
+  `envs\brain\Scripts\python.exe -m pip install -r brain\requirements-pet.txt` (Linux:
+  `envs/brain/bin/python -m pip install -r brain/requirements-pet.txt`), or the Use page's **Desktop pet** button (it
+  offers the same install); the page opened in the browser meanwhile. No **Desktop pet** button on the Use page → it
+  shows only on Windows or in a Linux graphical session (`DISPLAY` or `WAYLAND_DISPLAY`), and only in a browser on the
+  PC she runs on, at `http://localhost:<chat_port>` or `http://127.0.0.1:<chat_port>` (not over Tailscale, a tunnel or
+  a LAN address: her window opens on that PC's desktop, §8.2). The button answers `Her desktop window did not open in
+  time` or `stopped with code N` → `logs\pet.log`; `The full output is in logs/pet-install.log` → that file (pip's own
+  words). `Her window was started as administrator, so this page may not close it` → close it with its own ✕ (hover
+  her). Her window opens and closes at once → `logs\pet.log` (`OpenAmika is not answering at …`: speech is not up, or
+  pass `--url`). Her window is a grey or dark box instead of see-through → Windows 10 or an early Windows 11, untested,
+  or Linux X11 without a compositor (§8.2): use the browser page.
 - Wizard says `Some part is missing — she can't fully work yet.` → fix the red rows on the Setup page.
 - She answers the same words twice → one utterance is committed once (2026-11-09): the Stop button (`{"type":
   "stop"}`, `DialogSession.force_stop`) commits only speech still in progress, never the already-committed one
@@ -1362,6 +1415,11 @@ each entry below was checked against the code):
 ```powershell
 envs\brain\Scripts\python.exe -m pip install -r requirements-dev.txt
 envs\brain\Scripts\python.exe -B -m pytest tests -k "not live" -p no:cacheprovider -q
+```
+
+```bash
+envs/brain/bin/python -m pip install -r requirements-dev.txt
+envs/brain/bin/python -B -m pytest tests -k "not live" -p no:cacheprovider -q
 ```
 
 About 680 offline tests: the output contract and both streaming parsers (parity), prompt assembly, memory, the usage
@@ -1396,7 +1454,8 @@ sides changed), the SenseVoice downloader, and `setup_tts.py` against a local st
 resume, verify, repair, `--from-dir` (also a copy without the doll), banks.json, the paper doll at its own revision
 and before it is pinned).
 Replay tests that need MekaHime's archived corpora skip
-themselves. GitHub Actions runs the same command on Windows with Python 3.11 (`.github/workflows/tests.yml`). The
+themselves. GitHub Actions runs both the offline Python suite (Python 3.11) and the Playwright browser suite
+(`tests/browser`) on Windows (`windows-latest`) and Ubuntu Linux (`ubuntu-latest`) (`.github/workflows/tests.yml`). The
 tests resolve their temp folders, so an 8.3 short `TEMP` (a long Windows user name) is fine. On an install in use the
 suite passes too: the tests that guard what ships (the neutral identity in `config/build_f.json`, the OpenRouter
 preset in `config/llm_roles.json`, her persona copies) read git's index (`tests/_shipped.py`,
