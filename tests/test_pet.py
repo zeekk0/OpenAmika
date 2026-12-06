@@ -134,13 +134,13 @@ class GeometryTests(unittest.TestCase):
 class LaunchPetTests(unittest.TestCase):
     def test_pet_check_names_the_install_command(self):
         with mock.patch.object(launch.importlib.util, "find_spec", return_value=None), \
-                mock.patch.object(launch.os, "name", "nt"):
+                mock.patch.object(launch, "os", SimpleNamespace(name="nt")):
             level, detail = launch.pet_check()
         self.assertEqual(level, "err")
         self.assertIn("-m pip install -r " + os.path.join("brain", "requirements-pet.txt"), detail)
         self.assertIn("browser", detail)
         with mock.patch.object(launch.importlib.util, "find_spec", return_value=object()), \
-                mock.patch.object(launch.os, "name", "nt"):
+                mock.patch.object(launch, "os", SimpleNamespace(name="nt")):
             self.assertEqual(launch.pet_check()[0], "ok")
 
     def test_the_row_follows_the_window(self):

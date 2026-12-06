@@ -72,6 +72,7 @@ import json
 import urllib.request
 import os
 import re
+import ntpath
 import shlex
 import subprocess
 import sys
@@ -572,10 +573,11 @@ def autostart_config(scfg: dict):
     raw = (scfg or {}).get("autostart")
     if isinstance(raw, str):
         try:
-            parts = shlex.split(raw.strip(), posix=False)
+            parts = shlex.split(raw.strip(), posix=os.name != "nt")
         except ValueError:
             parts = raw.strip().split()
-        parts = [p.strip('"') for p in parts]
+        if os.name == "nt":
+            parts = [p.strip('"') for p in parts]
         raw = {"command": parts[0], "args": parts[1:]} if parts else None
     if not isinstance(raw, dict) or not str(raw.get("command") or "").strip():
         return None
@@ -591,11 +593,13 @@ def launch_path(value: str, command: bool = False) -> str:
     """An autostart path as it is run, by the same rule as launch.py's launch_path (the launcher starts the agents
     first, the brain restarts them): %VARIABLES% expanded (%LOCALAPPDATA%\\hermes\\bin\\hermes.exe), a relative path
     taken from the OpenAmika folder. A bare command name (`hermes`) is left to the PATH."""
-    text = os.path.expandvars(str(value).strip())
+    text = os.path.expanduser(ntpath.expandvars(str(value).strip()))
     if command and not ("/" in text or "\\" in text):
         return text
     if Path(text).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", text) or text.startswith(("\\\\", "//")):
         return text
+    if os.name != "nt":
+        text = text.replace("\\", "/")
     return str(_OPENAMIKA / text)
 
 
@@ -636,19 +640,20 @@ def start_agent(name: str, scfg: dict, *, force: bool = False):
             return rec                                  # still coming up
         if rec["attempts"] >= _AUTOSTART_MAX_ATTEMPTS or now - float(rec.get("last") or 0) < _AUTOSTART_MIN_GAP:
             return None
-    cmd = [launch_path(cfg["command"], command=True), *(os.path.expandvars(a) for a in cfg["args"])]
+    cmd = [launch_path(cfg["command"], command=True), *(ntpath.expandvars(a) for a in cfg["args"])]
     rec.update({"attempts": rec["attempts"] + 1, "last": now, "started_at": now, "cmd": " ".join(cmd), "error": None})
     try:
-        log = open(_agent_log_path(name), "ab")
-        log.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} OpenAmika starting {name}: {rec['cmd']}\n".encode("utf-8"))
-        kwargs = dict(cwd=launch_path(cfg["cwd"]) if cfg["cwd"] else None,
-                      env={**os.environ, "PYTHONIOENCODING": "utf-8", **cfg["env"]},
-                      stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-        if os.name == "nt":
-            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-        else:
-            kwargs["start_new_session"] = True
-        rec["proc"] = subprocess.Popen(cmd, **kwargs)
+        with open(_agent_log_path(name), "ab") as log:
+            log.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} OpenAmika starting {name}: {rec['cmd']}\n".encode("utf-8", "backslashreplace"))
+            log.flush()
+            kwargs = dict(cwd=launch_path(cfg["cwd"]) if cfg["cwd"] else None,
+                          env={**os.environ, "PYTHONIOENCODING": "utf-8", **cfg["env"]},
+                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+            if os.name == "nt":
+                kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            else:
+                kwargs["start_new_session"] = True
+            rec["proc"] = subprocess.Popen(cmd, **kwargs)
         print(f"[tools] {name}: starting agent (pid {rec['proc'].pid}): {rec['cmd']}")
     except Exception as error:
         rec["proc"], rec["error"] = None, f"{type(error).__name__}: {str(error)[:200]}"
