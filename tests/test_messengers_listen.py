@@ -2,6 +2,7 @@
 reaches her brain, and the discord.listen config. unittest, so it runs without pytest."""
 import asyncio
 import contextlib
+import itertools
 import json
 import re
 import socket
@@ -44,9 +45,13 @@ GUILD = SimpleNamespace(id=500, me=SimpleNamespace(display_name="Amika"))
 SERVER_TAG = re.compile(r"^\[Discord: [^\]]+ \(@[\w.]+\)\] ")
 
 
+MESSAGE_IDS = itertools.count(9000)
+
+
 def a_message(**fields):
     """A Discord message as the bot gets it: an ordinary one, from an account, unless a field says otherwise."""
-    return SimpleNamespace(**{"type": service.discord.MessageType.default, "webhook_id": None, **fields})
+    return SimpleNamespace(**{"type": service.discord.MessageType.default, "webhook_id": None, "id": next(MESSAGE_IDS),
+                              **fields})
 
 
 def nowhere():
@@ -80,6 +85,11 @@ class FakeChannel:
         self.typed = 0                  # how often "typing…" was shown here, ever
         self.sends = []                 # one dict per message: its text and what else send() was given
         self.seen = []                  # what the channel showed, in order: a message's text, "typing…", "typing ends"
+        self.past = []                  # what its history holds, the newest first
+
+    async def history(self, limit=100, before=None):
+        for message in self.past[:limit]:
+            yield message
 
     async def send(self, text, allowed_mentions=None, **how):
         self.sends.append({"text": text, "allowed_mentions": allowed_mentions, **how})
@@ -201,6 +211,9 @@ class ServerChannel(unittest.IsolatedAsyncioTestCase):
         patcher = mock.patch.object(service, "TOOLS_PATH", ROOT / "tests" / "no-such-tools.json")
         patcher.start()
         self.addCleanup(patcher.stop)
+        quiet = mock.patch.object(service, "STREAM_QUIET_S", 0)      # the tests of streamed messages set it
+        quiet.start()
+        self.addCleanup(quiet.stop)
         patcher = mock.patch.object(service, "CHECK_RETRY_S", self.check_retry_s)
         patcher.start()
         self.addCleanup(patcher.stop)
