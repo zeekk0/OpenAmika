@@ -15,7 +15,8 @@ Only programs on this PC may call it (local_callers_only): a request that names 
 Origin header (a web page), is refused, and each POST needs the header X-Build-F-Action: messengers and a JSON body.
 
 Text only: no TTS, no stage. A message from an allowed user becomes one brain turn; her quick line
-(surface) and her real reply (deep) go out as plain messages, split to the platform's limit. The turn is
+(surface) and her real reply (deep) go out as two messages, to a bot as one (Chat.one_message), split to the
+platform's limit. The turn is
 "protected" in the brain once her first message is delivered (what the first TTS audio does on stage).
 Turns she starts herself (a reflection making her speak first, a helper's result) reach the chat she last
 talked in. Her commands are serialized: one turn at a time, in the order the messages came, except that a
@@ -63,7 +64,7 @@ from core import (CONFIG_PATH, LIMITS, TERMINAL_EVENTS, TITLES, TOOLS_PATH, Chim
                   never_said, owner_state, place_for, public_tag, public_text, public_view, replies_from, save_config,
                   sender_tag, sound_tags, she_answers, split_message, stored_listen, tools_enabled, turn_context,
                   names_her)
-from core import Budget, owner_id  # noqa: E402  (who he is, and the budgets of public places)
+from core import Budget, owner_id, unfinished, without_cursor  # noqa: E402  (who he is, and the budgets of public places)
 from advisors import (CHIME_ADVISORS, POST_ADVISORS, POST_LINE_CHARS, NoAdvice, in_words, named,  # noqa: E402
                       never_a_problem, never_chime, no_answer, no_answer_words, no_post_advisor, try_advisor,
                       unusable)
@@ -82,6 +83,9 @@ BUSY_AGAIN_S = 1.0                  # a message her brain answered busy for is s
 BUSY_AGAIN_MAX_S = 5.0              # and the gap doubles with each further busy up to this (Outbox._again_in)
 MAX_YIELDING = 50                   # the most turns from public places that wait for her at one time
 MENTIONS_MAX = 100                  # the most accounts one Discord message may be allowed to notify
+STREAM_QUIET_S = 2.0                # a bot's message is read once it was not edited for this long: some post a first
+                                    # piece and edit it until the answer is whole (DiscordBot._finished)
+STREAM_MAX_S = 30.0                 # and at the latest this long after it was posted
 HINT_EVERY_S = 3600                 # how often an unknown sender is told their id
 FEATURES_EVERY_S = 60               # how often a linked brain whose health answer could not be read is asked again
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
@@ -130,6 +134,8 @@ class Chat:
         """One of her lines as this chat sends it, before it is split to the chat's limit (Outbox.on_event)."""
         return text
 
+    one_message = False     # her lines of a turn are kept and posted as one message when the turn ends
+
     async def send(self, text):
         raise NotImplementedError
 
@@ -156,7 +162,11 @@ class DiscordChat(Chat):
         self.sender, self.people = sender, people or []
         self.owner, self.heard, self.spoke, self.addressed = owner, heard, spoke, addressed
         self.names = names                 # a public place with name wake: the names that are hers there
-        self.reply_to = reply_to           # a reference to the message this turn answers, in a place with reply_to
+        # A reference to the message this turn answers, in a place with reply_to. Every message of hers in the turn
+        # is a Discord reply to it, her real reply like her quick line, and each piece of one split for Discord's
+        # limit: a reader that follows what is attached to a message finds her whole answer there. Each notifies
+        # its author, as a person's second reply to the same message does.
+        self.reply_to = reply_to
         self.public, self.yields, self.max_wait_s, self.outbound = public, yields, max_wait_s, outbound
         self.dropped = dropped             # called when the turn never reaches her, to give its per_person slot back
         self.silenced = False              # a public place: the reply was refused, so this turn sends nothing more
@@ -211,6 +221,13 @@ class DiscordChat(Chat):
         listened in server channels. In a server channel it waits until more of her is coming."""
         return self.dm
 
+    @property
+    def one_message(self):
+        """A bot answers the first message it receives: her quick line, before her real reply is there. So what
+        she says to a bot account goes out as one message, her quick line and her real reply joined, when the turn
+        ends. People get the two messages, the way a person texts twice."""
+        return bool((self.sender or {}).get("is_bot"))
+
     def as_sent(self, text):
         """Outside a public place her @handle and @name of the people she may call on become real mentions
         here, before the split: a mention is longer than the name it stands for, so a piece cut first could
@@ -222,6 +239,7 @@ class DiscordChat(Chat):
             raise NotSent
         # She never pings a bot account: two companions that ping each other answer each other without end. The
         # reply pings the author of the message she answers only when that is a person.
+        reference = self.reply_to
         person = not (self.sender or {}).get("is_bot")
         if self.public:
             # Anyone can speak to her here and so steer what she writes. Whatever is in her text, an @handle or
@@ -240,10 +258,10 @@ class DiscordChat(Chat):
                 everyone=False, roles=False, users=[discord.Object(id=i) for i in ids[:MENTIONS_MAX]],
                 replied_user=person)}
         try:
-            if self.reply_to is not None:
+            if reference is not None:
                 # The reply pings the author of the message it answers: the code addresses the right person.
                 try:
-                    await self.channel.send(text, reference=self.reply_to, mention_author=person, **how)
+                    await self.channel.send(text, reference=reference, mention_author=person, **how)
                 except discord.HTTPException as error:
                     # Only a refusal of the reply itself, which leaves the message she answers standing, is a
                     # reason to send the same words plain: the channel's history is closed to her. Any other
@@ -254,6 +272,7 @@ class DiscordChat(Chat):
                     if not self._history_closed(error):
                         raise
                     log.info(f"{self.label}: could not send as a reply ({str(error)[:80]}); sending it plain")
+                    self.reply_to = None   # the rest of the turn too: Discord would refuse each reply the same way
                     await self.channel.send(text, **how)
             else:
                 await self.channel.send(text, **how)
@@ -273,7 +292,6 @@ class DiscordChat(Chat):
                 log.warning(f"{self.label}: Discord refused her message (HTTP {error.status}, code {code}); "
                             "nothing more of this turn is posted in a public place")
             raise NotSent from error
-        self.reply_to = None               # only her first delivered message of the turn is the reply
         if self.outbound is not None:
             self.outbound.sent()
         if self.spoke is not None:
@@ -470,7 +488,7 @@ class Turn:
                                         # it was given up. on_event ends it in order, under the lock
         self.sent = 0
         self.links = 0                  # links taken out of her words, in a public place
-        self.lines = []                 # her lines so far, in a checked public place: kept until the turn ends
+        self.lines = []                 # her lines so far, where they are kept until the turn ends (_deliver)
         self.busy = False               # her brain answered busy: it started nothing, and the message is sent again
         self.again = False              # her brain dropped it before she said anything of it: queued once more
 
@@ -775,7 +793,7 @@ class Outbox:
                 await self._deliver(turn, turn.chat.as_sent(text), system=(event == "error"))
             if event == "surface_done":
                 # Once her quick line is out: "typing…" while her deep layer writes on, or while her lines wait
-                # for the check of a public place (Turn.lines); a quick line with nothing after it was all.
+                # for the end of the turn (Turn.lines); a quick line with nothing after it was all.
                 if str(data.get("mode") or "") in ("think", "say+think") or turn.lines:
                     turn.answers.set()
                 else:
@@ -843,15 +861,22 @@ class Outbox:
                 # together at the end.
                 turn.lines.append(text)
                 return
+        if turn.chat.one_message and not system:
+            turn.lines.append(text)
+            return
         await self._send(turn, text, system)
 
     async def _post_checked(self, turn):
-        """The end of a turn in a checked public place: its lines are compared with never_say and put to the
-        outbound advisor as one text, as they would be posted (after the mention markup and the links are out,
-        before the split). They are posted in order if all of it passes, and none of them is posted otherwise."""
+        """The end of a turn whose lines were kept. In a checked public place they are compared with never_say and
+        put to the outbound advisor as one text, as they would be posted (after the mention markup and the links
+        are out, before the split). They are posted in order if all of it passes, and none of them is posted
+        otherwise. Lines kept for a bot (Chat.one_message) are posted as one message, checked or not."""
         lines, turn.lines = turn.lines, []
-        if not await turn.chat.outbound.may_post("\n".join(lines)):
+        checked = turn.chat.public and turn.chat.outbound is not None and turn.chat.outbound.checked
+        if checked and not await turn.chat.outbound.may_post("\n".join(lines)):
             return
+        if turn.chat.one_message:
+            lines = ["\n".join(lines)]         # to a bot: one message (Chat.one_message), the text that was checked
         if turn.halted:
             # The turn was given up while the advisor was asked. Its answer comes too late for the room.
             log.info(f"turn {turn.turn_id}: given up before its check was answered; nothing of it is posted")
@@ -1109,6 +1134,12 @@ class Outbound:
         return (p_problem, "") if 0.0 <= p_problem <= 1.0 else (None, f"{p_problem} is not a probability")
 
 
+class Stream:
+    """A bot's message she waits for: as it stands now, and an event that says it was edited."""
+    def __init__(self, message):
+        self.message, self.edited = message, asyncio.Event()
+
+
 class DiscordBot(Bot):
     platform = "discord"
     bot_turns = 3       # answers to bot accounts in a row, per channel, before a person must speak
@@ -1118,6 +1149,7 @@ class DiscordBot(Bot):
         self.client = None
         self.known = {}                 # allow-listed user id -> {id, handle, name}
         self.unresolved = {}            # allow-listed user id Discord could not resolve -> when it is looked up again
+        self.streams = {}               # message id -> Stream: the messages of bots that are not read yet
         self.lookups = asyncio.Lock()   # one lookup of the allow list at a time (_people)
         self.listen = ListenSettings()
         self.listening = False          # the gateway really sends her server messages that do not @mention her
@@ -1355,9 +1387,21 @@ class DiscordBot(Bot):
         @client.event
         async def on_message(message):
             try:
-                await self._on_message(message)
+                if self.client is not client:
+                    return
+                message = await self._finished(message)
+                if self.client is client:           # not one that was started again while a bot was still writing
+                    await self._on_message(message)
             except Exception as error:
                 log.warning(f"discord: message handling failed: {error}")
+
+        @client.event
+        async def on_message_edit(before, after):
+            try:
+                if self.client is client and before.content != after.content:   # a link's preview is an edit too
+                    self._edited(after)
+            except Exception as error:
+                log.warning(f"discord: an edit was not followed: {error}")
 
         return client
 
@@ -1404,6 +1448,8 @@ class DiscordBot(Bot):
 
     async def stop(self):
         self.epoch += 1
+        for stream in self.streams.values():
+            stream.edited.set()         # nobody waits any longer for a bot to finish (_finished)
         self.online = False
         client, self.client = self.client, None
         if client is not None:
@@ -1423,6 +1469,52 @@ class DiscordBot(Bot):
         entry_id = self._entry_id(message.channel)
         return (epoch != self.epoch or self.client is None or bool(self.tripped(entry_id))
                 or self.quiet(entry_id, message.author.id))
+
+    async def _finished(self, message):
+        """A bot's message as it stands once the bot is done with it; anyone else's at once. A bot that streams its
+        answer posts a first piece and edits it until the text is whole. While it ends in a cursor (core.unfinished)
+        more is to come, and the edit that takes the cursor away ends it. Without one nothing says so, and it is
+        done when it was not edited for STREAM_QUIET_S. After STREAM_MAX_S it is read as it stands. When she is stopped
+        the wait is over, and on_message drops the message."""
+        if (not message.author.bot and message.webhook_id is None) or message.author.id == self.client.user.id:
+            return message
+        epoch, loop = self.epoch, asyncio.get_running_loop()
+        end = loop.time() + STREAM_MAX_S
+        stream = self.streams[message.id] = Stream(message)
+        try:
+            while epoch == self.epoch and (left := end - loop.time()) > 0:
+                writing = unfinished(stream.message.content)
+                stream.edited.clear()
+                try:
+                    await asyncio.wait_for(stream.edited.wait(), left if writing else min(left, STREAM_QUIET_S))
+                except asyncio.TimeoutError:
+                    break
+                if writing and not unfinished(stream.message.content):
+                    break
+        finally:
+            del self.streams[message.id]
+        return stream.message
+
+    def _edited(self, message):
+        """A message was edited: one she waits for goes on (_finished), and one she holds as a line of its channel
+        says there what it says now, unless she does not hear its account there any more. It is never a turn: she
+        answers a message once."""
+        stream = self.streams.get(message.id)
+        if stream is not None:
+            stream.message = message
+            stream.edited.set()
+            return
+        room = self.rooms.get(message.channel.id)
+        if room is None:
+            return
+        place, user_id = self._place(message.channel, message.guild), message.author.id
+        if (place.deaf or user_id in place.muted or self.quiet(self._entry_id(message.channel), user_id)
+                or not (place.public or user_id in self.allowed)):
+            return
+        text = self._text(message)
+        if place.max_chars:
+            text = clipped(text, place.max_chars)
+        room.edited(message.id, text)
 
     async def _on_message(self, message):
         if self.client is None or message.author.id == getattr(self.client.user, "id", None):
@@ -1467,16 +1559,19 @@ class DiscordBot(Bot):
                     # limit longer than discord.py waits out: the hint is a courtesy, and it is due again in an hour
                     log.info(f"discord: could not send the allow-list hint to {user_id}: {error}")
             return
-        text = self._text(message)
-        if not text:
+        if not self._text(message):
             return
-        if place.max_chars:
-            text = clipped(text, place.max_chars)
         if in_server and not self._may_write(message.channel, message.guild):
             return
         people = await self._people()
         if self._moved_on(epoch, message):
             return
+        # Read after the wait: until its line is recorded nothing else follows an edit of it (_edited).
+        mentioned, text = self._mentions_her(message), self._text(message)
+        if not text or (in_server and not mentioned and not self.listening):
+            return
+        if place.max_chars:
+            text = clipped(text, place.max_chars)
         if in_server:
             chat, text = await self._server_turn(message, text, people, mentioned, place, epoch)
             if chat is None:
@@ -1765,8 +1860,10 @@ class DiscordBot(Bot):
 
     def _text(self, message):
         """The message's words as she reads them: her own @ (and her bot's role's) cut out of a server message,
-        anyone else's as @handle."""
+        anyone else's as @handle, and no cursor of a bot that never finished its message."""
         text = message.content or ""
+        if message.author.bot or message.webhook_id is not None:
+            text = without_cursor(text)
         if message.guild is not None:
             text = re.sub(rf"<@!?{self.client.user.id}>", " ", text)
             role = getattr(message.guild, "self_role", None)
@@ -1803,7 +1900,8 @@ class DiscordBot(Bot):
         others = tuple({u.id: _person(u) for u in (*message.mentions, replied_author)
                         if u is not None and u.id != me.id}.values())
         return Said(sender, text, self.clock(), mentions_her=mentioned,
-                    replies_to_her=getattr(replied_author, "id", None) == me.id, to_others=bool(others), others=others)
+                    replies_to_her=getattr(replied_author, "id", None) == me.id, to_others=bool(others), others=others,
+                    id=message.id)
 
     def _bot_speaks(self, message, place):
         """A bot account that may start a turn in a public place: the place says `answer_bots`, and the bot
@@ -1839,6 +1937,19 @@ class DiscordBot(Bot):
         if text:
             room = self._room(message.channel.id, place)
             room.record_bot(self._said(message, text, _person(message.author)))
+
+    def _being_written(self, channel, place):
+        """What bots are still writing in this channel (_finished), as it stands: it becomes a line of the room, or a
+        turn, once it is done, and whoever speaks before that is answered with it in the context. Only of accounts
+        she hears there, as in _on_message."""
+        entry_id, lines = self._entry_id(channel), []
+        for stream in self.streams.values():
+            message, user_id = stream.message, stream.message.author.id
+            if (message.channel.id == channel.id and user_id not in place.muted and not self.quiet(entry_id, user_id)
+                    and (place.public or (user_id in self.allowed and message.webhook_id is None))
+                    and (text := self._text(message))):
+                lines.append(self._said(message, text, _person(message.author)))
+        return lines
 
     def _room(self, channel_id, place):
         """This channel's Room, with the settings that hold there now: a Room outlives a start of the bot (start),
@@ -1902,7 +2013,8 @@ class DiscordBot(Bot):
         if self.listening:
             room = self._room(message.channel.id, place)     # what was said in this very channel or post
             names, decider = self._names(message), self._decider(entry_id, place)
-            lines = room.transcript(said.at)
+            lines = (*room.transcript(said.at), *self._being_written(message.channel, place))
+            lines = lines[max(0, len(lines) - place.listen.context_messages):]
             heard = room.classify(said, self._wake_names(message, place))
         turns = None                       # the count of this account's turns here, where a cap holds for it
         if place.per_person is not None and str(sender["id"]) != owner_id:

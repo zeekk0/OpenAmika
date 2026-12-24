@@ -1,8 +1,9 @@
 # Text her — Discord & Telegram
 
 `messengers/service.py` lets you text Amika from a Discord bot or a Telegram bot. **Words only**: no voice, no stage.
-Her quick line and her real reply arrive as two ordinary messages, the way a person texts twice. `launch.py` starts
-the service next to the speech gateway; its row on the launcher says which bots are online, or what needs a look.
+Her quick line and her real reply arrive as two ordinary messages, the way a person texts twice; a bot gets them as
+one. `launch.py` starts the service next to the speech gateway; its row on the launcher says which bots are online, or
+what needs a look.
 
 Everything is set on the Setup page → **Text her**, which saves to `config/messengers.json` on this PC. Out of the box
 she answers the people on her allow list: their DMs, and their @mentions in a server. Listening in server channels,
@@ -92,7 +93,15 @@ channel of your own server is never kept in her memory; a bot that DMs her is ke
 message in a channel of your server that is not to her is still a background line there (below), so it goes with
 your next turn in that channel and can be put to whoever decides about joining in. She answers bot accounts at most 3 times in a row in one channel, then stays quiet toward bots there until a person
 speaks, and she never pings a bot: an `@handle` of a bot in her words stays plain text, and her note on a bot's turn
-says it is a bot account and that an @ does not reach it.
+says it is a bot account and that an @ does not reach it. What she says to a bot account goes out as one
+message, her quick line and her real reply joined, when her turn ends: a bot answers the first message it receives,
+and would answer her quick line before her real reply is there. Only a text over 2000 characters is still split.
+People still get the two.
+Some bots stream an answer: they post a first piece and edit it until it is whole. So she reads a bot's message once it
+is finished: when the edit comes that takes away the cursor at its end (`▌`), or, with no cursor, when it was not edited
+for 2 seconds; after 30 seconds as it stands, without the cursor. A line she holds of a channel follows an edit of its
+message, a person's too. An edit is never answered: she answers a message once.
+Whoever speaks to her while a bot still writes is answered with what it has written so far in the context.
 
 ## Listening in server channels
 
@@ -162,8 +171,8 @@ the contributor's own ([docs/measurements/](measurements/README.md)); `scripts/e
 the servers and channels her bot can see (`· she cannot write here` where it lacks *Send Messages*), or **Paste a
 channel id…** (Discord: right-click the channel → *Copy Channel ID*). The editor opens on the channel:
 
-- **Her name calls her here**, **Answer as a Discord reply** (her first message replies to the one it answers, which
-  notifies its author), **Join in here** (*As everywhere*, *Yes*, *No*).
+- **Her name calls her here**, **Answer as a Discord reply** (every message of hers in a turn replies to the message it
+  answers: her quick line, her real reply, and each piece of one split for Discord's limit; each notifies its author), **Join in here** (*As everywhere*, *Yes*, *No*).
 - **Ignored accounts (user ids)**: their messages there are as if never written.
 - **Only listed channels there**: on that server she hears nothing outside the channels listed on the card, an
   @mention included. A server left so with none of its channels listed gets a row of its own with **Hear it again**.
@@ -464,8 +473,9 @@ and `advise_per_hour` (600: how many questions her brain answers for joining in 
 hour, the Test's included; 0 answers none; file only).
 
 Fixed in code: 3 answers to bots in a row outside public channels, 50 waiting turns from public channels, 150 s for one
-turn, 60 s for the check of one turn, 2 background lines per bot in a public channel, 2000 characters a message she
-reads (`MAX_INCOMING`), and the split of her replies at 2000 (Discord) and 4096 (Telegram) characters.
+turn, 60 s for the check of one turn, 2 background lines per bot in a public channel, 2 s without an edit and 30 s at
+most before a bot's message is read, 2000 characters a message she reads (`MAX_INCOMING`), and the split of her
+replies at 2000 (Discord) and 4096 (Telegram) characters.
 
 ## The service's HTTP routes
 
@@ -509,7 +519,7 @@ Discord DM, server message or public channel / Telegram message (someone she hea
   → outbox: one turn at a time; public channels wait for every other chat
   → brain  emit("message", {text, turn_id, context, channel, origin})     brain/PROTOCOL.md
   ← busy                 → sent again in a moment (a turn at home is not protected yet)
-  ← surface_done.reply   → her quick line (held with the rest in a checked public channel)
+  ← surface_done.reply   → her quick line (held with the rest in a checked public channel, or for a bot)
   ← deep_done.speech     → her real reply (segments with Her sounds as emoji on; her quick line's repeat
                            already cut by the brain)
   ← end, or dropped      → the turn is over

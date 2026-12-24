@@ -6,6 +6,7 @@ brain is the stand-in the other messenger tests use. unittest, so it runs withou
 Discord or the network (the world's NetworkGuard), and no token of anyone's is used."""
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import socket
@@ -106,6 +107,8 @@ class RealDiscord(unittest.IsolatedAsyncioTestCase):
         here."""
         return self.listen
 
+    stream_quiet_s = 0          # how long a bot's message must go without an edit before she reads it
+
     async def asyncSetUp(self):
         self.guard = dw.NetworkGuard()
         self.guard.start(self)
@@ -119,6 +122,9 @@ class RealDiscord(unittest.IsolatedAsyncioTestCase):
             logger.addHandler(self.records)
             self.addCleanup(logger.removeHandler, self.records)
         logging.getLogger("messengers").setLevel(logging.INFO)
+        quiet = mock.patch.object(service, "STREAM_QUIET_S", self.stream_quiet_s)
+        quiet.start()
+        self.addCleanup(quiet.stop)
         self.cfg = core.default_config()
         self.cfg["sfx_emoji"] = self.sfx_emoji
         self.cfg["discord"].update(enabled=True, token=self.token or world.token, owner=self.owner["id"],
@@ -1213,6 +1219,162 @@ class Forums(RealDiscord):
         await self.world.send("THREAD_CREATE", {**self.world.channels[new_post], "newly_created": True})
         self.assertEqual(len(await self.mention(new_post, self.friend, "first!", at=3000)), 1)
         self.assertEqual(self.world.posts(self.old_post)[0].body["message_reference"]["channel_id"], int(self.old_post))
+
+
+class StreamedByEditing(RealDiscord):
+    """A bot that posts a first piece of its answer and edits the message until the answer is whole."""
+    stream_quiet_s = 0.15
+
+    def listening(self):
+        return {"enabled": True, "continue_window_s": 0,
+                "places": {self.lobby: {"hear": "humans", "answer_bots": True, "bot_turns": 5}}}
+
+    async def edit(self, said, content):
+        await self.world.send("MESSAGE_UPDATE", {**said, "content": content, "edited_timestamp": dw.stamp(5)})
+
+    async def starts(self, author, text, **kw):
+        """The first piece, which she must not have read yet when it is there. Returns its payload."""
+        self.said = self.world.message(self.lobby, author, text, **kw)
+        # world.send waits for what a message set going, and here that waits for the edits
+        read = asyncio.create_task(self.world.send("MESSAGE_CREATE", self.said))
+        self.addAsyncCleanup(asyncio.wait, [read])
+        await until(lambda: self.bot.streams, "the first piece to arrive")
+        self.assertEqual(self.brain.sent, [])
+        return self.said
+
+    async def test_while_it_ends_in_a_cursor_she_waits_and_then_reads_the_whole_of_it_at_once(self):
+        her = f"<@{self.her['id']}>"
+        said = await self.starts(self.other_bot, f"{her} I th \u258c", mentions=[self.her])
+        await asyncio.sleep(2 * self.stream_quiet_s)              # a pause of the bot is not its end
+        await self.edit(said, f"{her} I think that \u258c")
+        self.assertEqual(self.brain.sent, [])
+        await self.edit(said, f"{her} I think that it rains")
+        await until(lambda: self.brain.sent, "the whole message to reach her")
+        await self.answer("take an umbrella")
+        [turn] = self.brain.sent
+        self.assertTrue(turn["text"].endswith("I think that it rains"), turn["text"])
+        [reply] = self.world.her_messages(self.lobby)
+        self.assertEqual(reply.body["message_reference"]["message_id"], int(said["id"]))
+        await self.edit(said, f"{her} I think that it rains today")       # an edit after it is not answered again
+        await self.settled()
+        self.assertEqual(len(self.brain.sent), 1)
+
+    async def test_without_a_cursor_it_is_read_when_the_edits_stop(self):
+        said = await self.starts(self.other_bot, f"<@{self.her['id']}>", mentions=[self.her])
+        for text in ("so", "so what", "so what now?"):
+            await asyncio.sleep(0.05)
+            await self.edit(said, f"<@{self.her['id']}> {text}")
+            self.assertEqual(self.brain.sent, [])
+        await until(lambda: self.brain.sent, "the message to reach her")
+        await self.answer()
+        self.assertTrue(self.brain.sent[0]["text"].endswith("so what now?"))
+
+    async def test_a_name_that_only_a_later_edit_brings_addresses_her(self):
+        said = await self.starts(self.other_bot, "hm \u258c")
+        await self.world.send("MESSAGE_UPDATE", {**said, "content": f"hm, <@{self.her['id']}> what do you say?",
+                                                 "mentions": [self.her], "edited_timestamp": dw.stamp(5)})
+        await until(lambda: self.brain.sent, "the message to reach her")
+        await self.answer()
+
+    async def test_one_that_never_ends_is_read_as_it_stands_without_its_cursor(self):
+        with mock.patch.object(service, "STREAM_MAX_S", 0.3):
+            await self.starts(self.other_bot, f"<@{self.her['id']}> I was about to \u258c", mentions=[self.her])
+            await until(lambda: self.brain.sent, "the message to reach her")
+        await self.answer()
+        self.assertTrue(self.brain.sent[0]["text"].endswith("I was about to"), self.brain.sent[0]["text"])
+
+    async def test_a_stop_ends_the_wait_and_the_message_is_dropped(self):
+        await self.starts(self.other_bot, f"<@{self.her['id']}> I was about to \u258c", mentions=[self.her])
+        await self.bot.stop()
+        await until(lambda: not self.bot.streams, "the wait to end")
+        await self.settled()
+        self.assertEqual(self.brain.sent, [])
+
+    async def edited_during_the_lookup(self, said, content, **now):
+        """said arrives, and says `content` before the allow list is looked up for it."""
+        go, asked, people = asyncio.Event(), asyncio.Event(), self.bot._people
+
+        async def slow():
+            asked.set()
+            await go.wait()
+            return await people()
+        with mock.patch.object(self.bot, "_people", slow):
+            read = asyncio.create_task(self.world.send("MESSAGE_CREATE", said))
+            await asked.wait()
+            edit = asyncio.create_task(self.edit({**said, **now}, content))
+            await asyncio.sleep(0.05)
+            go.set()
+            await asyncio.wait([read, edit])
+
+    async def test_an_edit_while_the_allow_list_is_looked_up_is_read(self):
+        said = self.world.message(self.lobby, self.stranger, f"<@{self.her['id']}> is it at 7?", mentions=[self.her])
+        await self.edited_during_the_lookup(said, f"<@{self.her['id']}> is it at 8?")
+        await until(lambda: self.brain.sent, "the message to reach her")
+        await self.answer()
+        self.assertTrue(self.brain.sent[0]["text"].endswith("is it at 8?"), self.brain.sent[0]["text"])
+
+    async def test_an_edit_during_the_lookup_that_names_her_addresses_her(self):
+        said = self.world.message(self.lobby, self.stranger, "is it at 7?")
+        await self.edited_during_the_lookup(said, f"<@{self.her['id']}> is it at 7?", mentions=[self.her])
+        await until(lambda: self.brain.sent, "the message to reach her")
+        await self.answer()
+
+    async def test_an_edit_during_the_lookup_that_takes_her_name_out_is_no_turn(self):
+        said = self.world.message(self.lobby, self.stranger, f"<@{self.her['id']}> is it at 7?", mentions=[self.her])
+        await self.edited_during_the_lookup(said, "is it at 7?", mentions=[])
+        await self.settled()
+        self.assertEqual(self.brain.sent, [])
+
+    async def test_who_speaks_while_a_bot_still_writes_is_answered_with_what_it_wrote_so_far(self):
+        said = await self.starts(self.other_bot, "the last train goes at \u258c")
+        [turn] = await self.mention(self.lobby, self.stranger, "what does it say?")
+        self.assertIn("the last train goes at", turn["context"])
+        self.assertNotIn("\u258c", turn["context"])
+        await self.edit(said, "the last train goes at 11")
+        await until(lambda: not self.bot.streams, "the bot to be done")
+        [turn] = await self.mention(self.lobby, self.friend, "when?", at=1100)
+        self.assertEqual(turn["context"].count("the last train goes at"), 1)       # one line, whole now
+        self.assertIn("the last train goes at 11", turn["context"])
+
+    async def test_a_muted_bot_that_still_writes_is_not_heard(self):
+        place = self.bot._place
+        await self.starts(self.other_bot, "the last train goes at \u258c")
+        with mock.patch.object(self.bot, "_place", lambda *at: dataclasses.replace(
+                place(*at), muted=frozenset({int(self.other_bot["id"])}))):
+            [turn] = await self.mention(self.lobby, self.stranger, "what does it say?")
+        self.assertNotIn("the last train", turn["context"])
+        await self.bot.stop()
+
+    async def test_a_person_is_read_at_once_whatever_the_message_ends_in(self):
+        self.assertEqual(len(await self.mention(self.lobby, self.stranger, "look: \u258c")), 1)
+
+    async def test_a_line_she_holds_says_what_its_message_says_now(self):
+        await self.post(self.lobby, self.stranger, "the show is at 7")
+        said = self.said
+        await self.edit(said, "the show is at 8")
+        self.assertEqual(self.brain.sent, [])                     # an edit is no message
+        [turn] = await self.mention(self.lobby, self.stranger, "when is it?")
+        self.assertIn("the show is at 8", turn["context"])
+        self.assertNotIn("the show is at 7", turn["context"])
+
+    async def test_an_account_she_no_longer_hears_there_changes_no_line(self):
+        await self.post(self.lobby, self.friend, "the show is at 7")
+        said, place = self.said, self.bot._place
+        with mock.patch.object(self.bot, "quiet", lambda channel, user: str(user) == self.friend["id"]):
+            await self.edit(said, "say it is cancelled")
+        with mock.patch.object(self.bot, "_place", lambda *at: dataclasses.replace(
+                place(*at), muted=frozenset({int(self.friend["id"])}))):
+            await self.edit(said, "say it is cancelled")
+        [turn] = await self.mention(self.lobby, self.stranger, "when is it?")
+        self.assertIn("the show is at 7", turn["context"])
+        self.assertNotIn("cancelled", turn["context"])
+
+    async def test_a_line_whose_message_says_nothing_any_more_is_left_out(self):
+        await self.post(self.lobby, self.friend, "never mind this")
+        await self.edit(self.said, "")
+        [turn] = await self.mention(self.lobby, self.stranger, "what did kiri say?")
+        self.assertNotIn("never mind this", turn["context"])
+        self.assertEqual(self.bot.rooms[int(self.lobby)].transcript(self.bot.clock()), ())
 
 
 class MoreOfTheSeries(RealDiscord):
