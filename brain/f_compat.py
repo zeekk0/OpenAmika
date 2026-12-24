@@ -27,8 +27,12 @@ What these servers do not have in common, and how each is handled here:
   on every call. ``_send`` asks at the address that answered last, then IPv4 before IPv6.
 - Usage. Some servers report none: the call still counts as complete, with zero tokens.
 - Cost. A server of your own charges nothing: the ledger books these calls at zero, as it does Ollama's. An https
-  server that reports its charge in the usage object (reported_charge) is booked at it, cost source "provider";
-  any other is booked at zero, "unreported". No price is known before a call, so the reservation is a placeholder.
+  server that reports its charge in the usage object (reported_charge) is booked at it, cost source "provider". One
+  that lists its prices beside its models has them read at detect (f_prices): they give the reservation, and the
+  cost of a call that reports no charge, "price_table"; one that ends unfinished and without usage has no cost,
+  "unavailable", and f_settle estimates it. A model in the reviewed table config/hosted_prices.json (Google's Gemini
+  API) is priced the same way. Any other is booked at zero, "unreported", and as no price is known before a call, its
+  reservation is a placeholder.
 - JSON mode. LM Studio refuses ``response_format: json_object``, so none is sent; the writer's prompt asks for JSON.
 - Parameters. A 400 naming ``max_completion_tokens`` or ``stream_options`` adapts the request once and is
   remembered per server. A refused request generated nothing, so this is not a retry of a call that ran.
@@ -54,10 +58,12 @@ from f_memory import _write
 from f_ollama import ANSWER_TOKENS
 from f_openrouter import (MAX_OUTPUT_TOKENS, OpenRouterClient, OpenRouterError, ROLES, _merge, first_line,
                           normalize_usage)
+from f_prices import ceiling, clean_price, price_bound, price_cost, published_price, reviewed_model
 from f_usage import _label
 
 COMPAT = "openai_compat"
 CONFIG_NAME = "openai_compat.json"
+PRICES_NAME = "hosted_prices.json"              # reviewed prices of hosted APIs that list none themselves
 KEY_ENV = "OPENAI_COMPAT_API_KEY"
 DEFAULT_URL = "http://127.0.0.1:1234/v1"       # LM Studio's default; llama.cpp and vLLM differ only in the port
 ADDRESS_NEEDED = "The server address must look like http://127.0.0.1:1234/v1 or https://host/v1, with no credentials"
@@ -241,7 +247,8 @@ def _model_row(row):
 
 
 class _Read(dict):
-    """The config as load_compat_config read it. key_stamp: the number of the key that was in force then."""
+    """The config as load_compat_config read it. key_stamp: the number of the key that was in force then. reviewed:
+    the reviewed price table beside it, which is not part of the config and is never saved with it."""
 
 
 def load_compat_config(root):
@@ -264,7 +271,16 @@ def load_compat_config(root):
     config = _Read({"base_url": base, "key_base_url": bound if isinstance(bound, str) else None,
                     "detected_at": doc.get("detected_at"),
                     "models": [m for m in (_model_row(r) for r in (doc.get("models") or [])) if m]})
+    # What the server at base_url published beside its models at the last detect: {its name for the model: price}.
+    prices = doc["prices"] if isinstance(doc.get("prices"), dict) else {}
+    prices = {name: price for name, price in ((n, clean_price(p)) for n, p in prices.items()) if price}
+    if prices:
+        config["prices"] = prices
     config.key_stamp = stamp
+    try:
+        config.reviewed = json.loads((path.parent / PRICES_NAME).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        config.reviewed = None          # no table: such a server's calls are booked as unreported
     return config
 
 
@@ -352,9 +368,10 @@ def _error_detail(response, key=""):
     return (detail.replace(key, "…") if key else detail)[:240]
 
 
-def discover(http, base_url, key="", *, timeout=(3, 15)):
+def discover(http, base_url, key="", *, timeout=(3, 15), prices=None):
     """The chat models this server lists: [{name}], sorted. Read-only; raises when it does not answer. `key` is
-    the caller's to judge (saved_key): it is sent to this address as given."""
+    the caller's to judge (saved_key): it is sent to this address as given. A dict passed as `prices` is filled
+    with the price of each of these models that the server publishes one for (f_prices.published_price)."""
     base = compat_base_url(base_url)
     try:
         addresses = local_address(base)
@@ -382,7 +399,14 @@ def discover(http, base_url, key="", *, timeout=(3, 15)):
     rows = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
         raise OpenRouterError("the answer has no model list (is this the OpenAI-compatible address?)")
-    models = [m for m in (_model_row({"name": r.get("id")}) for r in rows if isinstance(r, dict)) if m]
+    models = []
+    for row in rows:
+        model = _model_row({"name": row.get("id")}) if isinstance(row, dict) else None
+        if model:
+            models.append(model)
+            price = published_price(row)
+            if price and prices is not None:
+                prices[model["name"]] = price
     return sorted(models, key=lambda m: m["name"])
 
 
@@ -409,6 +433,30 @@ def reported_charge(usage):
     return None
 
 
+def _reviewed(compat, entry):
+    """What the reviewed price table holds for a model entry on its own server, or {} (f_prices.reviewed_model)."""
+    base = entry.get("base_url") or compat.get("base_url") or DEFAULT_URL
+    return reviewed_model(getattr(compat, "reviewed", None), base, entry.get("served_name") or entry.get("name")) or {}
+
+
+def listed_price(compat, entry):
+    """The price known for a model entry before a call, or None. A server of your own charges nothing. A published
+    price belongs to the server that was detected, not to an entry on another one, and it wins over the reviewed
+    table's."""
+    base = entry.get("base_url") or compat.get("base_url") or DEFAULT_URL
+    if is_local(base):
+        return None
+    published = (compat.get("prices") or {}) if base == compat.get("base_url") else {}
+    return published.get(entry.get("served_name") or entry["name"]) or _reviewed(compat, entry).get("price")
+
+
+def thinking_tokens(compat, entry):
+    """What a model that reasons first spends before its answer budget starts: the entry's own figure, else the
+    config's, else the reviewed price table's for this model; None when nobody gives one."""
+    tokens = entry.get("thinking_tokens", compat.get("thinking_tokens"))
+    return _reviewed(compat, entry).get("thinking_tokens") if tokens is None else tokens
+
+
 def compat_role_config(compat, model_name, role, *, max_tokens=None):
     """Per-role parameters for a listed model (the shape the role manager and the client read)."""
     role = "memory_write" if role == "memory_extraction" else role
@@ -416,18 +464,22 @@ def compat_role_config(compat, model_name, role, *, max_tokens=None):
     if role not in ROLES or not isinstance(model_name, str) or entry is None:
         raise ValueError("Unknown role, or this server does not list that model (detect models first)")
     answer = ANSWER_TOKENS[role] if max_tokens is None else max_tokens
-    # a model that reasons first spends this before the answer budget starts
-    thinking = entry.get("thinking_tokens", compat.get("thinking_tokens"))
+    thinking = thinking_tokens(compat, entry)
     if isinstance(answer, int) and isinstance(thinking, int) and not isinstance(thinking, bool) and thinking > 0:
         answer = min(answer + thinking, MAX_OUTPUT_TOKENS)
     if isinstance(answer, bool) or not isinstance(answer, int) or not 1 <= answer <= MAX_OUTPUT_TOKENS:
         raise ValueError("max_tokens must be an integer between 1 and 8192")
     served = entry.get("served_name") or model_name
     options = {"chat_template_kwargs": copy.deepcopy(entry["chat_template_kwargs"])} if "chat_template_kwargs" in entry else {}
+    price = listed_price(compat, entry)
+    if price:
+        options["price"] = copy.deepcopy(price)
+    dearest = ceiling(price) if price else {"input": 0.0, "output": 0.0}
     return {**options, "transport": COMPAT, "model_id": model_name, "api_model": served, "canonical_slug": served,
             "provider_tag": COMPAT, "provider_name": "OpenAI-compatible server", "role": role, "max_tokens": answer,
             "reasoning": None, "reasoning_enabled": False, "mandatory_reasoning": False,
-            "max_price": {"prompt": 0.0, "completion": 0.0, "request": 0.0}, "reservation_input_rate": 0.0,
+            "max_price": {"prompt": dearest["input"], "completion": dearest["output"], "request": 0.0},
+            "reservation_input_rate": dearest["input"],
             "base_url": entry.get("base_url") or compat.get("base_url") or DEFAULT_URL, "supported_parameters": [],
             "structured_outputs_advertised": False}
 
@@ -528,6 +580,9 @@ class CompatClient(OpenRouterClient):
         return make_compat_body(config, messages, stream=stream)
 
     def _reservation(self, config, body):
+        if config.get("price"):
+            size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            return price_bound(config["price"], size, body.get("max_tokens"))
         return 0.00001        # a positive reservation keeps the budget gate happy; the price is zero or unknown
 
     def _prepare(self, config, body, metadata, url):
@@ -535,24 +590,41 @@ class CompatClient(OpenRouterClient):
         receipt["request_id"] = "compat-" + uuid.uuid4().hex[:12]     # telemetry keys its timings by id
         receipt["actual_provider"] = COMPAT
         receipt["_think"] = ThinkFilter(config["role"])
-        # The reservation is a placeholder, not a bound on the price, so a charge the server reports afterwards is
-        # not "more than was reserved" (f_openrouter's settle step reads this).
+        if config.get("price"):
+            receipt["price"] = copy.deepcopy(config["price"])     # what the settle step prices the call from
+        # The reservation is a placeholder, or an estimate from the list price (a model that thinks may be billed
+        # beyond max_tokens). It does not bound the price, so a charge the server reports afterwards is not "more
+        # than was reserved" (f_openrouter's settle step reads this).
         receipt["reservation_is_placeholder"] = True
         return handle, receipt
 
     def _usage(self, receipt, embedding):
+        finished = receipt.pop("_finished", True)
         raw = receipt.get("raw_usage") or {}
         counts = {k: raw[k] if isinstance(raw.get(k), int) and not isinstance(raw.get(k), bool) and raw[k] >= 0 else 0
                   for k in ("prompt_tokens", "completion_tokens")}
         local = is_local(self.base_url)
         charge = None if local else reported_charge(raw)
-        receipt["raw_usage"] = dict(counts, cost=0.0 if charge is None else charge)
+        source, basis = "local" if local else "unreported" if charge is None else "provider", None
+        if source == "unreported" and receipt.get("price") and any(counts.values()):
+            # No charge in the answer, but the price is known: these token counts at the price of the call's day.
+            charge, basis = price_cost(receipt["price"], raw, datetime.fromisoformat(receipt["started_at"]))
+            source = "price_table"
+        if source == "unreported" and receipt.get("price") and not finished:
+            # It ended before its usage came (cancelled, a dropped stream), and this server charges for it: the cost is
+            # missing, not zero, so that f_settle estimates it as it does an unfinished OpenRouter call.
+            receipt["raw_usage"], source = {}, "unavailable"
+        else:
+            receipt["raw_usage"] = dict(counts, cost=0.0 if charge is None else charge)
         usage = normalize_usage(receipt["raw_usage"], embedding=embedding)
-        usage["cost_source"] = "local" if local else "unreported" if charge is None else "provider"
+        usage["cost_source"] = source
+        if basis:
+            usage["price_basis"] = basis
         return usage
 
     def _settle(self, handle, receipt, started, done, cancelled, error, *, embedding=False, drained=False):
         think = receipt.pop("_think", None)   # a filter is not JSON; the receipt is archived
+        receipt["_finished"] = done and not cancelled       # for _usage, which takes it out again
         if done and not cancelled and think is not None and think.state == "thinking":
             receipt["reasoning_unfinished"] = True
             with contextlib.suppress(Exception):    # a console that cannot write the model's name: the call still settles
@@ -741,7 +813,8 @@ def install_compat(g):
             # a saved key goes only to the address it was entered for
             key = new_key or saved_key(load_compat_config(root), base)
             try:
-                models = discover(g["http_requests"], base, key)
+                prices = {}
+                models = discover(g["http_requests"], base, key, prices=prices)
             except OpenRouterError as error:
                 return jsonify({"ok": False, "error": f"No usable answer from {base}: {str(error)[:160]}"}), 503
             except Exception:
@@ -761,6 +834,7 @@ def install_compat(g):
                         bound = base
                     save_compat_config(root, {"base_url": base, "key_base_url": bound,
                                               "models": merged_models(current["models"], models),
+                                              **({"prices": prices} if prices else {}),
                                               "detected_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
                 finally:
                     if manager is not None:
