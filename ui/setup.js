@@ -1849,14 +1849,45 @@
   // An arrow key or a typed letter on the closed select only moves through the options, as Windows lets it, and
   // Enter, or Space on a chosen option, then opens the editor for the option shown.
   const BROWSE_KEYS = /^(ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|PageDown)$/;
+  const MOVE_KEYS = /^(ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/;
   for (const [id, kind] of [["msgRulesAdd", "rules"], ["msgOpenAdd", "open"]]) {
     const select = $(id);
-    let browsing = false;
+    let browsing = false, typed = "", typedAt = 0;
     const openChosen = () => {
       const value = select.value;
       select.value = "";
       browsing = false;
       if (value) openSheet({ id: value === "paste" ? "" : value, kind, paste: value === "paste", opener: select });
+    };
+    // the options a key may land on: the disabled "Loading…" placeholder is skipped
+    const enabled = () => [...select.options].map((o, i) => (o.disabled ? -1 : i)).filter((i) => i >= 0);
+    const move = (key) => {
+      const list = enabled();
+      if (!list.length) return;
+      const cur = list.indexOf(select.selectedIndex);
+      let pick;
+      if (key === "Home") pick = list[0];
+      else if (key === "End") pick = list[list.length - 1];
+      else if (key.startsWith("Page")) {
+        const dir = key === "PageUp" ? -1 : 1, from = cur < 0 ? (dir > 0 ? list.length - 1 : 0) : cur;
+        pick = list[Math.min(list.length - 1, Math.max(0, from + dir * 10))];
+      } else {
+        const dir = key === "ArrowUp" ? -1 : 1, from = cur < 0 ? (dir > 0 ? -1 : list.length) : cur;
+        pick = list[(from + dir + list.length) % list.length];
+      }
+      if (pick !== undefined) select.selectedIndex = pick;
+    };
+    // letters typed in a row find the next option whose text starts with them, as a closed select's type-ahead does
+    const typeAhead = (key) => {
+      const now = Date.now();
+      typed = now - typedAt > 1000 ? key : typed + key;
+      typedAt = now;
+      const want = typed.toLowerCase(), list = enabled(), texts = list.map((i) => select.options[i].text.toLowerCase());
+      const from = list.indexOf(select.selectedIndex);
+      for (let n = 1; n <= list.length; n++) {
+        const j = (from + n + list.length) % list.length;
+        if (texts[j].startsWith(want)) { select.selectedIndex = list[j]; return; }
+      }
     };
     select.addEventListener("keydown", (event) => {
       if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
@@ -1865,7 +1896,12 @@
         return;
       }
       const list = event.key === " " || event.key === "F4" || (event.altKey && /^Arrow(Up|Down)$/.test(event.key));   // they open the list
-      browsing = !list && (BROWSE_KEYS.test(event.key) || (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey));
+      const char = event.key.length === 1 && event.key !== " " && !event.ctrlKey && !event.metaKey && !event.altKey;
+      if (list) typed = "";
+      browsing = !list && (BROWSE_KEYS.test(event.key) || char);
+      if (!browsing) return;
+      if (MOVE_KEYS.test(event.key)) { event.preventDefault(); typed = ""; move(event.key); }
+      else if (char) { event.preventDefault(); typeAhead(event.key); }
     });
     select.addEventListener("pointerdown", () => { browsing = false; });
     select.addEventListener("change", () => { if (!browsing) openChosen(); });
